@@ -25,6 +25,217 @@ objetive_function_ : Objective function based on the method you picked.
 @author: Eliezyer de Oliveira
 """
 
+import numpy as np
+import warnings
+from numpy.linalg import svd, norm, inv, cond
+from scipy.stats import zscore
+
+class ContrastiveCommunicationSubspace:
+    """
+    Contrastive Communication Subspace via Cross-Decomposition.
+
+    Parameters:
+    -----------
+    method : {'difference', 'ratio', 'normalized_difference', 'normalized_index'}
+        Method to compute contrastive subspace.
+    normalize : bool
+        If True, data will be normalized (z-score) before computation.
+    alpha : float
+        Parameter used only in the 'difference' method.
+    max_cond_number : float
+        Maximum allowed condition number for matrix inversion.
+    """
+
+    """TO DO
+    [ ]add a method for doing fit for multiple alphas and returning multiple models """
+
+    def __init__(self, method='difference', normalize=True, alpha=1.0, max_cond_number=1e13):
+        self.method = method
+        self.normalize = normalize
+        self.alpha = alpha
+        self.max_cond_number = max_cond_number
+
+    def _validate_and_normalize(self, X):
+        """Normalize data using z-score normalization."""
+        if self.normalize:
+            X_norm = zscore(X, axis=0)
+            return X_norm / norm(X_norm, axis=0)
+        return X
+
+    def fit(self, *, region1_conditionA, region2_conditionA, region1_conditionB, region2_conditionB):
+        """
+        Compute the contrastive subspace explicitly specifying each input.
+
+        Parameters:
+        -----------
+        region1_conditionA : ndarray
+            Data from Region 1, Condition A.
+        region2_conditionA : ndarray
+            Data from Region 2, Condition A.
+        region1_conditionB : ndarray
+            Data from Region 1, Condition B.
+        region2_conditionB : ndarray
+            Data from Region 2, Condition B.
+
+        Example:
+        --------
+        ccs.fit(
+            region1_conditionA=data_r1_A,
+            region2_conditionA=data_r2_A,
+            region1_conditionB=data_r1_B,
+            region2_conditionB=data_r2_B
+        )
+        """
+
+        # Validate and normalize inputs
+        self.region1_condA = self._validate_and_normalize(region1_conditionA)
+        self.region2_condA = self._validate_and_normalize(region2_conditionA)
+        self.region1_condB = self._validate_and_normalize(region1_conditionB)
+        self.region2_condB = self._validate_and_normalize(region2_conditionB)
+
+        self._check_shapes()
+
+        # Finding joint basis to compute contrastive covariance
+        self._find_joint_basis()
+
+        # Calculating covariance matrices (projected into the joint basis)
+        n_samples_A = self.region1_condA.shape[0]
+        n_samples_B = self.region1_condB.shape[0]
+        cov_A = (self.region1_condA@self.Uorig).T @ (self.region2_condA@self.Vorig) / (n_samples_A-1)
+        cov_B = (self.region1_condB@self.Uorig).T @ (self.region2_condB@self.Vorig) / (n_samples_B-1)
+
+        # Contrastive covariance based on selected method
+        self._compute_contrastive_covariance(cov_A, cov_B)
+
+        # Project loadings into the original space (this will be different for different methods, remember M matrix)
+        self.region1_loadings_ = self.Uorig @ self.U_contrast
+        self.region2_loadings_ = self.Vorig @ self.V_contrast
+
+        # Compute scores
+        self.region1_scores_condA = self.region1_condA @ self.region1_loadings_
+        self.region2_scores_condA = self.region2_condA @ self.region2_loadings_
+        self.region1_scores_condB = self.region1_condB @ self.region1_loadings_
+        self.region2_scores_condB = self.region2_condB @ self.region2_loadings_
+
+    def _compute_contrastive_covariance(self, cov_A, cov_B):
+        """Compute contrastive covariance based on method."""
+        if self.method == 'difference':
+            contrast_cov = cov_A - self.alpha * cov_B
+            self.objective_ = "Cov(A) - alpha * Cov(B)"
+        elif self.method == 'ratio':
+            contrast_cov = cov_A @ inv(self._regularize(cov_B))  # this is not correct, needs to be fixed
+            self.objective_ = "Cov(A) / Cov(B)"
+        elif self.method == 'normalized_difference':
+            contrast_cov = (cov_A - cov_B) @ inv(self._regularize(cov_B)) # this is not correct, needs to be fixed
+            self.objective_ = "(Cov(A) - Cov(B)) / Cov(B)"
+        elif self.method == 'normalized_index':
+            denominator = self._regularize(cov_A + cov_B) # this is not correct, needs to be fixed
+            contrast_cov = (cov_A - cov_B) @ inv(denominator)
+            self.objective_ = "(Cov(A) - Cov(B)) / (Cov(A) + Cov(B))"
+        else:
+            raise ValueError(f"Unknown method '{self.method}' selected.")
+
+        # Eigen-decomposition for contrastive directions
+        U_contrast, S_contrast, Vt_contrast = svd(contrast_cov, full_matrices=False)
+        self.U_contrast = U_contrast
+        self.V_contrast = Vt_contrast.T
+        self.contrast_values_ = S_contrast
+    
+    def _find_joint_basis(self):
+        """Find joint basis across conditions."""
+        concatenated_region1 = np.concatenate((self.region1_condA, self.region1_condA), axis=0)
+        concatenated_region2 = np.concatenate((self.region2_condA, self.region2_condB), axis=0)
+        R1R2 = concatenated_region1.T @ concatenated_region2  # this is the cross-covariance
+        
+        # joint basis
+        U, S, Vt = svd(R1R2, full_matrices=False)
+
+        #tolerance for rank-deficiency
+        tol = max(R1R2.shape) * np.finfo(S.max()).eps
+        
+
+        if sum(S > tol) < max_dim:
+            warnings.warn('Input data is rank-deficient! Discarding dimensions.')
+            max_dim = sum(S > tol)  # the number of gcPCs we can return
+        
+        # Set number of dimensions to return
+        if sum(np.char.equal(self.method, ['difference', 'ratio', 'normalized_difference', 'normalized_index'])) & ~np.isinf(self.Ncalc):
+            warnings.warn('Ncalc is only relevant if using orthogonal communication subspace. Will calculate full set of communication subspace.')
+            print(str(max_dim) + ' dimensions will be returned.')
+        elif sum(np.char.equal(self.method, ['v2.1', 'v3.1', 'v4.1'])):
+            max_dim = int(np.min((self.Ncalc, max_dim)))  # either the requested by user or maximum rank there can be
+            print(str(max_dim) + ' dimensions will be returned.')
+
+        V = Vt.T.copy()
+        self.N_dim = max_dim
+        self.Uorig = U[:, :max_dim]
+        self.Vorig = Vt[:, :max_dim]
+
+
+    def _regularize(self, matrix):
+        """Regularize matrix inversion if ill-conditioned."""
+        if cond(matrix) > self.max_cond_number:
+            warnings.warn('Matrix ill-conditioned; regularizing.')
+            regularization_term = np.eye(matrix.shape[0]) * np.max(matrix) / self.max_cond_number
+            return matrix + regularization_term
+        return matrix
+
+    def _check_shapes(self):
+        """Check that input arrays have compatible shapes."""
+        shapes = [
+            self.region1_condA.shape[1], self.region2_condA.shape[1],
+            self.region1_condB.shape[1], self.region2_condB.shape[1]
+        ]
+        if len(set(shapes)) != 1:
+            raise ValueError("All inputs must have the same number of features.")
+
+        if self.region1_condA.shape[0] != self.region1_condB.shape[0]:
+            raise ValueError("Region 1 must have the same number of samples in conditions A and B.")
+        if self.region2_condA.shape[0] != self.region2_condB.shape[0]:
+            raise ValueError("Region 2 must have the same number of samples in conditions A and B.")
+
+    def transform(self, *, region1_data, region2_data):
+        """
+        Project new data onto the computed contrastive subspace.
+
+        Parameters:
+        -----------
+        region1_data : ndarray
+            New data for Region 1.
+        region2_data : ndarray
+            New data for Region 2.
+
+        Returns:
+        --------
+        tuple of ndarray
+            Projected data for Region 1 and Region 2.
+        """
+        region1_proj = region1_data @ self.region1_loadings_
+        region2_proj = region2_data @ self.region2_loadings_
+        return region1_proj, region2_proj
+
+    def fit_transform(self, *, region1_conditionA, region2_conditionA, region1_conditionB, region2_conditionB):
+        """
+        Fit the model and immediately return projected scores.
+
+        Returns:
+        --------
+        tuple of ndarray
+            Scores for Region 1 and Region 2 in both conditions.
+        """
+        self.fit(
+            region1_conditionA=region1_conditionA,
+            region2_conditionA=region2_conditionA,
+            region1_conditionB=region1_conditionB,
+            region2_conditionB=region2_conditionB
+        )
+        return (self.region1_scores_condA, self.region2_scores_condA,
+                self.region1_scores_condB, self.region2_scores_condB)
+    
+
+
+# original code below:
+
 import warnings
 import numpy as np
 import numpy.linalg as LA
@@ -159,8 +370,8 @@ class gcCS():
         Ra1Rb1 = self.Ra1.T.dot(self.Ra1)
         Ra2Rb2 = self.Ra2.T.dot(self.Rb2)
 
-        # solving gcPCA
-        if self.method == 'v1':  # original cPCA
+        # solving contrastive communication subspace
+        if self.method == 'v1':  # similar to cPCA, but cross decomposition
             alpha = self.alpha
             URa1Rb1V = LA.multi_dot((U.T, Ra1Rb1, V))
             URa2Rb2V = LA.multi_dot((U.T, Ra2Rb2, V))
@@ -332,324 +543,3 @@ class gcCS():
     def fit_transform(self, Ra, Rb):
         self.fit(Ra, Rb)
         self.transform(Ra, Rb)
-
-
-# %% class for sparse generalized contrastive PCA
-class sparse_gcPCA():
-
-    def __init__(self, method='v4',
-                 Ncalc=np.inf,
-                 normalize_flag=True,
-                 Nsparse=np.inf,
-                 Nshuffle=0,
-                 lambdas = np.exp(np.linspace(np.log(1e-2), np.log(1), num=10)),
-                 alpha=1,
-                 alpha_null=0.975,
-                 tol=1e-8,
-                 max_steps=1000,
-                 cond_number=10 ** 13):
-
-        self.method = method
-        self.Nshuffle = Nshuffle
-        self.normalize_flag = normalize_flag
-        self.alpha = alpha
-        self.alpha_null = alpha_null
-        self.lambdas = lambdas
-        self.cond_number = cond_number
-        self.Ncalc = Ncalc
-        self.Nsparse = Nsparse
-        self.tol = tol
-        self.max_steps = max_steps
-        self.Ra = None
-        self.Rb = None
-
-    
-    def fit(self, Ra, Rb):
-        gcPCA_mdl = gcPCA(method=self.method,
-                          Ncalc=self.Ncalc,
-                          normalize_flag=self.normalize_flag,
-                          Nshuffle=self.Nshuffle,
-                          alpha=self.alpha,
-                          alpha_null=self.alpha_null,
-                          cond_number=self.cond_number)
-        gcPCA_mdl.fit(Ra,Rb)
-        
-        # pass results from gcPCA object to sparse gcPCA
-        self.Ra = gcPCA_mdl.Ra
-        self.Rb = gcPCA_mdl.Rb
-        self.Jorig = gcPCA_mdl.Jorig
-        self.original_loadings_ = gcPCA_mdl.loadings_
-        self.original_gcPCA = gcPCA_mdl
-        self.objective_function_ = gcPCA_mdl.objective_function_
-        
-        # solving sparse gcPCA
-        self.sparse_fitting()
-
-    def transform(self, Ra, Rb):
-        try:
-            x = self.sparse_loadings_
-            ra_transf = np.dot(Ra, x)
-            rb_transf = np.dot(Rb, x)
-            self.Ra_transformed_ = ra_transf
-            self.Rb_transformed_ = rb_transf
-        except:
-            print('Loadings not defined, you have to first fit the model')
-
-    # ancillary method
-    def sparse_fitting(self):
-        """Method to find sparse loadings of gcPCA, based on Zou et al 2006
-        sparse PCA method. It uses elastic net to identify the set of sparse
-        loadings"""
-        # covariance matrices
-        RaRa = self.Ra.T.dot(self.Ra)
-        RbRb = self.Rb.T.dot(self.Rb)
-        J = self.Jorig
-        # solving for sparse gcPCA
-        if self.method == 'v1':  # original cPCA
-            # fitting again
-            JRaRaJ = LA.multi_dot((J.T, RaRa, J))
-            JRbRbJ = LA.multi_dot((J.T, RbRb, J))
-            sigma = JRaRaJ - self.alpha * JRbRbJ
-
-            # splitting cov matrix in pos and neg parts
-            d, e = LA.eigh(sigma)
-            eig_idx = np.argsort(d)[::-1]
-            e = e[eig_idx]
-            d = d[:, eig_idx]
-            new_d_pos, new_d_neg = d.copy(), d.copy()
-
-            # Calculating only the requested amount
-            n_gcpcs_pos = np.sum(new_d_pos > 0)
-            # n_gcpcs_pos = np.sum(self.gcPCA_values_> 0)
-            # n_gcpcs_neg = np.sum(new_d_neg < 0)
-            if (n_gcpcs_pos - self.Nsparse) >= 0:
-                n_gcpcs_pos = self.Nsparse
-                n_gcpcs_neg = 0
-            else:
-                temp = self.Nsparse - n_gcpcs_pos
-                n_gcpcs_neg = temp
-
-            # separating positive and negative eigenvalues, flipping negative
-            new_d_pos[new_d_pos < 0] = 0
-            new_d_neg[new_d_neg > 0] = 0
-            new_d_neg = new_d_neg * -1  # Flipping the sign of negative eigenvalues
-
-            alpha_pos = new_d_pos.max() / self.cond_number  # fixing it to be positive definite
-            Mpos = e * np.sqrt(new_d_pos+alpha_pos) @ e.T 
-            
-            alpha_neg = new_d_neg.max() / self.cond_number  # fixing it to be positive definite
-            Mneg = e * np.sqrt(new_d_neg+alpha_neg) @ e.T
-
-            if n_gcpcs_pos > 0:
-                Mpos_loadings_ = self.spca_algorithm(Mpos,
-                                                self.original_loadings_[:, :n_gcpcs_pos],
-                                                self.lambdas)
-            else:
-                Mpos_loadings_ = []
-
-            if n_gcpcs_neg > 0:
-                Mneg_loadings_ = self.spca_algorithm(Mneg,
-                                                self.original_loadings_[:, n_gcpcs_pos:n_gcpcs_pos+n_gcpcs_neg],
-                                                self.lambdas)  # """THINK OF BETTER NAME THAN ORIGINAL, MAYBE NONSPARSE, OR TEMP"""
-            else:
-                Mneg_loadings_ = []
-
-            # Rearranging the PCs by vectors
-            final_loadings = []
-            for a in np.arange(self.lambdas.shape[0]):
-                if n_gcpcs_pos > 0 and n_gcpcs_neg > 0:
-                    final_loadings.append(np.concatenate((Mpos_loadings_[a], Mneg_loadings_[a]), axis=1))
-                elif n_gcpcs_pos==0 and n_gcpcs_neg > 0:
-                    final_loadings.append(np.array(Mneg_loadings_[a]))
-                else:
-                    final_loadings.append(np.array(Mpos_loadings_[a]))
-        else:
-            denom_well_conditioned = False
-            #  Define numerator and denominator according to the method requested
-            # JRaRaJ = LA.multi_dot((J.T, RaRa, J))
-            # JRbRbJ = LA.multi_dot((J.T, RbRb, J))
-            RaJ = self.Ra@J@J.T # reducing data to J
-            RbJ = self.Rb@J@J.T # reducing data to J
-            JRaRaJ = RaJ.T@RaJ
-            JRbRbJ = RbJ.T@RbJ
-
-            if sum(np.char.equal(self.method, ['v2', 'v2.1'])):
-                numerator = JRaRaJ
-                denominator = JRbRbJ
-                obj_info = 'Ra / Rb'
-            elif sum(np.char.equal(self.method, ['v3', 'v3.1'])):
-                numerator = JRaRaJ - JRbRbJ
-                denominator = JRbRbJ
-                obj_info = '(Ra-Rb) / Rb'
-            elif sum(np.char.equal(self.method, ['v4', 'v4.1'])):
-                numerator = JRaRaJ - JRbRbJ
-                denominator = JRaRaJ + JRbRbJ
-                
-                obj_info = '(Ra-Rb) / (Ra+Rb)'
-            else:
-                raise ValueError('Version input not recognized, please pick between v1-v4')
-
-            if not denom_well_conditioned:
-                if LA.cond(denominator) > self.cond_number:
-                    warnings.warn('Denominator is ill-conditioned, fixing it. ' +
-                                    'Be aware that gcPCA values will be' +
-                                    'slightly smaller')
-
-                    w = LA.eigvalsh(denominator)
-                    w = w[np.argsort(w)[::-1]]
-                    alpha = w[0] / self.cond_number - w[-1]
-                    denominator = denominator + np.eye(denominator.shape[0]) * alpha
-                    denom_well_conditioned = True
-                else:
-                    denom_well_conditioned = True
-
-            # Solving gcPCA
-            """solve sparse Y, then find x = J' M^-1 Y"""
-            
-            """ This is the original code"""
-            ### 
-            # JdenJ = J@denominator@J.T  # EFO: projecting back to feature space
-            
-            # # getting the square root matrix of denominator
-            # d, e = LA.eigh(JdenJ)
-            d, e = LA.eigh(denominator)
-            M = e * np.sqrt(d) @ e.T
-            
-            y = M@self.original_loadings_
-            sigma = LA.multi_dot((LA.inv(M).T,numerator,LA.inv(M))) # EFO: projecting back to feature space
-
-            ###
-            
-            # Getting eigenvectors
-            d, e = LA.eigh(sigma)
-            eig_idx = np.argsort(d)[::-1]
-            e = e[:, eig_idx]
-            d = d[eig_idx]
-            new_d_pos, new_d_neg = d.copy(), d.copy()
-
-            # Calculating only the requested amount by user
-            n_gcpcs_pos = np.sum(new_d_pos > 0)
-            if (n_gcpcs_pos - self.Nsparse) >= 0:
-                n_gcpcs_pos = self.Nsparse
-                n_gcpcs_neg = 0
-            else:
-                temp = self.Nsparse - n_gcpcs_pos
-                n_gcpcs_neg = temp
-
-            # separating positive and negative eigenvalues, flipping negative
-            new_d_pos[new_d_pos < 0] = 0
-            new_d_neg[new_d_neg > 0] = 0
-            new_d_neg = new_d_neg * -1  # Flipping the sign of negative eigenvalues
-
-            # Square root matrix of sigma plus
-            alpha_pos = new_d_pos.max() / self.cond_number  # fixing it to be positive definite
-            Mpos = e * np.sqrt(new_d_pos+alpha_pos) @ e.T  # this is passing it back to neural space to apply original loadings! > original e* np.sqrt(new_d_pos+alpha_pos) @ e.T
-
-            alpha_neg = new_d_neg.max() / self.cond_number  # fixing it to be positive definite
-            Mneg = e * np.sqrt(new_d_neg+alpha_neg) @ e.T  # this is passing it back to neural space to apply original loadings same original as above ^
-
-            if n_gcpcs_pos > 0:
-                Mpos_loadings_ = self.spca_algorithm(Mpos,
-                                                     y[:, :n_gcpcs_pos],
-                                                     self.lambdas)
-            else:
-                Mpos_loadings_ = []
-
-            if n_gcpcs_neg > 0:
-                Mneg_loadings_ = self.spca_algorithm(Mneg,
-                                                     y[:, n_gcpcs_pos:n_gcpcs_pos+n_gcpcs_neg],
-                                                     self.lambdas)
-            else:
-                Mneg_loadings_ = []
-
-            # Rearranging the PCs by vectors
-            final_loadings = []
-            for a in np.arange(self.lambdas.shape[0]):
-                if  n_gcpcs_pos > 0 and n_gcpcs_neg > 0:
-                    sigma_pos_loadings_ = LA.inv(M) @ Mpos_loadings_[a]
-                    sigma_neg_loadings_ = LA.inv(M) @ Mneg_loadings_[a]
-                    # sigma_pos_loadings_ = Mpos_loadings_[a]
-                    # sigma_neg_loadings_ = Mneg_loadings_[a]
-                    final_loadings.append(np.concatenate((sigma_pos_loadings_, sigma_neg_loadings_), axis=1))
-                elif n_gcpcs_pos == 0 and n_gcpcs_neg > 0:
-                    sigma_neg_loadings_ = LA.inv(M) @ Mneg_loadings_[a]
-                    # sigma_neg_loadings_ = Mneg_loadings_[a]
-                    final_loadings.append(sigma_neg_loadings_)
-                else:
-                    sigma_pos_loadings_ = LA.inv(M) @ Mpos_loadings_[a]
-                    # sigma_pos_loadings_ = Mpos_loadings_[a]
-                    final_loadings.append(sigma_pos_loadings_)
-            # x_temp = LA.multi_dot((J, LA.inv(m), v))
-        self.sparse_loadings_ = final_loadings
-        
-        temp_ra_scores = []
-        temp_ra_values = []
-        for sload in final_loadings:
-            temp = np.dot(self.Ra,sload)
-            temp_ra_scores.append(np.divide(temp,LA.norm(temp,axis=0)))
-            temp_ra_values.append(LA.norm(temp,axis=0))
-
-        self.Ra_scores_ = temp_ra_scores
-        self.Ra_values_ = temp_ra_values
-
-        temp_rb_scores = []
-        temp_rb_values = []
-        for sload in final_loadings:
-            temp = np.dot(self.Rb,sload)
-            temp_rb_scores.append(np.divide(temp,LA.norm(temp,axis=0)))
-            temp_rb_values.append(LA.norm(temp,axis=0))
-
-        self.Rb_scores_ = temp_rb_scores
-        self.Rb_values_ = temp_rb_values
-        # temp = np.dot(Ra, x);
-        
-        # self.Ra_values_ = LA.norm(temp,axis=0)
-        # temp = np.dot(Rb, x);
-        # self.Rb_scores_ = np.divide(temp,LA.norm(temp,axis=0))
-        # self.Rb_values_ = LA.norm(temp,axis=0)
-        # self.objective_function_ = obj_info
-        # self.objective_values_ = s_total
-
-    def spca_algorithm(self, M, V, lambda_array):
-        from sklearn.linear_model import LassoLars
-        """
-        Algorithm that finds the sparse PCs, as described in Zou, Hastie and Tibshirani, 2006
-        :param lambda_array: array with values of lambda to fit the model
-        :param v: arrays of initial PCs or gcPCs, size n x PCs, colum-wise PCs
-        :param n_pcs: number of n_pcs to return
-        :return: fitted sparse PCs for each lambda
-        """
-        betas_by_lambda = []
-        for lmbd in lambda_array:  # looping through lambdas vector
-            A = V.copy()
-            step, diff_criterion, criterion_past = 0, 1, 1e6
-            while (diff_criterion > self.tol and step < self.max_steps):
-                # ####
-                # Elastic net (lasso) step
-                beta = []
-                for a in np.arange(V.shape[1]):  # Looping through PCs
-                    y = M @ A[:, a]
-
-                    # Solving L1 constrain with least angle regression
-                    lasso_mdl = LassoLars(alpha=lmbd,
-                                          fit_intercept=False)
-                    lasso_mdl.fit(M, y)
-                    beta.append(lasso_mdl.coef_)
-                betas = np.vstack(beta).T
-
-                # ###
-                # Reduced Rank Procrustes rotation
-                u, _, v = LA.svd(M @ M.T @ betas, full_matrices=False)
-                A = u @ v
-                # Checking convergence of criterion
-                criterion = np.sum(LA.norm(M - (A @ betas.T @ M), axis=0)) + np.sum(lmbd * LA.norm(betas, ord=1, axis=0))
-                diff_criterion = np.abs(criterion_past - criterion)
-                criterion_past = criterion.copy()  # update criterion
-                step += 1
-
-            if step >= self.max_steps:
-                warnings.warn('sparse gcPCA did not converge to tol., returning last iteration gcPCs')
-            temp_betas = np.divide(betas, LA.norm(betas, axis=0))
-            temp_betas[:,LA.norm(betas, axis=0)==0] = 0  # when norm is zero, returning nan
-            betas_by_lambda.append(temp_betas)
-        return betas_by_lambda  # Returning sparse PCs for each lambda
