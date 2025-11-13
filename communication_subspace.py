@@ -135,8 +135,8 @@ class CrossDecomposition:
             raise ValueError("Unsupported method '{}'. Use 'correlation' or 'covariance'.".format(self.method))
         
         # saving weights to the object
-        self.x_weights_ = x_weights[:, self.n_components]
-        self.y_weights_ = y_weights[:, self.n_components]
+        self.x_weights_ = x_weights[:, :self.n_components]
+        self.y_weights_ = y_weights[:, :self.n_components]
 
         self.is_fitted_ = True
         return self
@@ -180,6 +180,7 @@ class CrossDecomposition:
     def score(self,X,Y):
         """ function to calculate the prediction performance of the model, using r^2 in covariance and r in correlation"""
         X_scores, Y_scores = self.transform(X,Y)
+        # calculating the criterion for correlation or covariance
         if self.method.lower() == 'correlation':
             X_scores_norm = X_scores / np.linalg.norm(X_scores,axis=0)
             Y_scores_norm = Y_scores / np.linalg.norm(Y_scores,axis=0)
@@ -190,10 +191,19 @@ class CrossDecomposition:
             elif self.n_components==1:
                 cross_correlation = X_scores_norm.T@Y_scores_norm
                 criterion = cross_correlation
+        elif self.method.lower() == 'covariance':
+            # using rho as a criterion
+            # TODO : get the rho as a correlation, then multiply by the variance that dimension explains
+            X_scores_norm = X_scores / np.linalg.norm(X_scores,axis=0)
+            Y_scores_norm = Y_scores / np.linalg.norm(Y_scores,axis=0)
+
+            cross_covariance = X_scores_norm.T@Y_scores_norm
+            if self.n_components>1:
+                criterion = np.diag(cross_covariance)
+            elif self.n_components==1:
+                criterion = cross_covariance
+
         return criterion
-
-
-
 
 class ReducedRankRegress:
     """
@@ -252,7 +262,14 @@ class ReducedRankRegress:
             Yhat = ols_mdl.predict(X)
         
         #predict Y from the full rank beta matrix
-        _,_,V = np.linalg.svd(Yhat,full_matrices=False)
+        # _,_,V = np.linalg.svd(Yhat,full_matrices=False)
+        # using eigen decomposition instead of svd for speed
+        C = np.dot(Yhat.T,Yhat)/(Yhat.shape[0]-1)
+        d,V = np.linalg.eigh(C)
+        #sorting the eigenvalues and eigenvectors
+        idx = np.argsort(d)[::-1]
+        d = d[idx]
+        V = V[:,idx].T # for later matching and swapping with SVD if needed
 
         # checking if rank is bigger than V
         if rank > V.shape[0]:
@@ -312,7 +329,7 @@ class ReducedRankRegress:
             Z = X - m
         
         #determining lambda
-        d,_ = np.linalg.eig(np.dot(Z.T,Z))
+        d,_ = np.linalg.eigh(np.dot(Z.T,Z))
         dMax = max(d)
         Lambda = np.divide(dMax*(1-dMaxShrink),dMaxShrink)
         
