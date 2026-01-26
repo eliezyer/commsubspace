@@ -1,0 +1,7 @@
+LICENSE
+setup.py
+CS_tools.egg-info/PKG-INFO
+CS_tools.egg-info/SOURCES.txt
+CS_tools.egg-info/dependency_links.txt
+CS_tools.egg-info/requires.txt
+CS_tools.egg-info/top_level.txt
