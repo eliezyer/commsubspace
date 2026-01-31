@@ -1,0 +1,13 @@
+Metadata-Version: 2.4
+Name: communication_subspace
+Version: 0.0.1
+Summary: Tools for neural communication subspace analysis
+Author: EFO
+License-File: LICENSE
+Requires-Dist: numpy
+Requires-Dist: scipy
+Requires-Dist: scikit-learn
+Dynamic: author
+Dynamic: license-file
+Dynamic: requires-dist
+Dynamic: summary

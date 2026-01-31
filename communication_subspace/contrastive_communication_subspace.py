@@ -159,7 +159,7 @@ class cCS:
             # Building N1 and N0 matrices
             N1 = np.block([
                     [np.zeros(temp_N1.shape), temp_N1],
-                    [temp_N1.T, np.zeros(temp_N1.shape.T)]
+                    [temp_N1.T, np.zeros(temp_N1.T.shape)]
                 ])
             
             N0 = np.block([[squared_N0, np.zeros(temp_N0.shape)],

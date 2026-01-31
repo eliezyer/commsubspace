@@ -1,0 +1,10 @@
+LICENSE
+setup.py
+communication_subspace/__init__.py
+communication_subspace/communication_subspace.py
+communication_subspace/contrastive_communication_subspace.py
+communication_subspace.egg-info/PKG-INFO
+communication_subspace.egg-info/SOURCES.txt
+communication_subspace.egg-info/dependency_links.txt
+communication_subspace.egg-info/requires.txt
+communication_subspace.egg-info/top_level.txt
