@@ -51,8 +51,9 @@ class cCS:
         self.max_cond_number = max_cond_number
 
     def _validate_and_normalize(self, X):
-        """Normalize data using z-score normalization."""
+        """Normalize data using z-score."""
         if self.normalize:
+            print("Normalizing data using z-score.")
             X_norm = zscore(X, axis=0)
             return X_norm / norm(X_norm, axis=0)
         return X
