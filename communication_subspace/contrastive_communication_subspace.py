@@ -116,7 +116,8 @@ class cCS:
     def _compute_contrastive_covariance(self, cross_cov_A, cross_cov_B):
         """Compute contrastive covariance based on method."""
         flag_RQ = False
-        m = cross_cov_A.shape[0]
+        #TODO: [ ] figure out a better way to identify the rank to be extracted
+        m = self.N_dim
         if self.method == 'difference':
             contrast_cov = cross_cov_A - self.alpha * cross_cov_B
             self.objective_ = "Cov(A) - alpha * Cov(B)"
@@ -129,17 +130,19 @@ class cCS:
             # building N1 and N0 matrices for ratio method
             temp_N1 = cross_cov_A
 
-            squared_N0 = cross_cov_B @ cross_cov_B.T
-            squared_N0T = cross_cov_B.T @ cross_cov_B
+            temp_N0 = cross_cov_B
+            squared_N0 = temp_N0 @ temp_N0.T
+            squared_N0T = temp_N0.T @ temp_N0
 
             self.objective_ = "Cross-Cov(A) / Cross-Cov(B)"
 
         elif self.method == 'normalized_difference':
             flag_RQ = True
             temp_N1 = cross_cov_A - cross_cov_B
+            temp_N0 = cross_cov_B
 
-            squared_N0 = cross_cov_B @ cross_cov_B.T
-            squared_N0T = cross_cov_B.T @ cross_cov_B
+            squared_N0 = temp_N0 @ temp_N0.T
+            squared_N0T = temp_N0.T @ temp_N0
 
             self.objective_ = "( Cross-Cov(A) - Cross-Cov(B) )/ Cross-Cov(B)"
 
@@ -147,8 +150,8 @@ class cCS:
             flag_RQ = True
 
             temp_N1 = cross_cov_A - cross_cov_B
-
             temp_N0 = cross_cov_A + cross_cov_B
+
             squared_N0 = temp_N0 @ temp_N0.T
             squared_N0T = temp_N0.T @ temp_N0
             
@@ -158,28 +161,34 @@ class cCS:
         
         if flag_RQ:
             # Building N1 and N0 matrices
-            N1 = np.block([
-                    [np.zeros(temp_N1.shape), temp_N1],
-                    [temp_N1.T, np.zeros(temp_N1.T.shape)]
-                ])
+            N1 = np.block([[np.zeros((m, m)), temp_N1],
+                    [temp_N1.T, np.zeros((m, m))]])
             
-            N0 = np.block([[squared_N0, np.zeros(temp_N0.shape)],
-                            [np.zeros(temp_N0.T.shape), squared_N0T]])
+            N0 = np.block([[squared_N0, np.zeros((m, m))],
+                            [np.zeros((m, m)), squared_N0T]])
             
-            # Regularize N0 if needed?
+            # Regularize N0 if needed
+            # TODO: [ ] use self.max_cond_number for this
+            eps = 1e-6
+            N0_reg = N0 + eps * np.eye(N0.shape[0])
 
             # Solve generalized eigenvalue problem
-            eigvals, eigvecs = eigh(N1, N0)
+            eigvals, eigvecs = eigh(N1, N0_reg)
+
+            # get the sqrtm of N0_reg
+            evals, evecs = eigh(N0_reg)
+            M = evecs @ (np.sqrt(evals) * evecs.T)
+            Minv = np.linalg.pinv(M)
 
             # Sort eigenvalues and eigenvectors in descending order (by absolute value)
-            sorted_indices = np.argsort(np.abs(eigvals))[::-1]
+            sorted_indices = np.argsort(eigvals)[::-1]
 
             eigvals_sorted = eigvals[sorted_indices]
-            eigvecs_sorted = eigvecs[:, sorted_indices]
+            feat_eigvecs_sorted = Minv @ eigvecs[:, sorted_indices]
 
             # separate the U and V parts
-            U_contrast = eigvecs_sorted[:m, :]
-            V_contrast = eigvecs_sorted[m:, :]
+            U_contrast = feat_eigvecs_sorted[:m, :m]
+            V_contrast = feat_eigvecs_sorted[m:, :m]
             S_contrast = eigvals_sorted
             
         # Store results
