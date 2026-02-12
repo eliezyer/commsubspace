@@ -103,9 +103,11 @@ class cCS:
         # Contrastive covariance based on selected method
         self._compute_contrastive_covariance(cross_cov_A, cross_cov_B)
 
-        # Project loadings into the original space (this will be different for different methods, remember M matrix)
-        self.region1_loadings_ = self.Uorig @ self.U_contrast
-        self.region2_loadings_ = self.Vorig @ self.V_contrast
+        # Project loadings into the original space (and unit norm)
+        temp_region1_loadings = self.Uorig @ self.U_contrast
+        temp_region2_loadings = self.Vorig @ self.V_contrast
+        self.region1_loadings_ = temp_region1_loadings/norm(temp_region1_loadings, axis=0)
+        self.region2_loadings_ = temp_region2_loadings/norm(temp_region2_loadings, axis=0)
 
         # Compute scores
         self.region1_scores_condA = self.region1_condA @ self.region1_loadings_
@@ -168,9 +170,7 @@ class cCS:
                             [np.zeros((m, m)), squared_N0T]])
             
             # Regularize N0 if needed
-            # TODO: [ ] use self.max_cond_number for this
-            eps = 1e-6
-            N0_reg = N0 + eps * np.eye(N0.shape[0])
+            N0_reg = self._regularize(N0)
 
             # Solve generalized eigenvalue problem
             eigvals, eigvecs = eigh(N1, N0_reg)
