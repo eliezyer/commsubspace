@@ -170,7 +170,9 @@ class cCS:
                             [np.zeros((m, m)), squared_N0T]])
             
             # Regularize N0 if needed
-            N0_reg = self._regularize(N0)
+            # N0_reg = self._regularize(N0)
+            eps = 1e-6 # TODO: the ._regularize method is not working well, need to figure out if cond number is too high
+            N0_reg = N0 + eps * np.eye(N0.shape[0])
 
             # Solve generalized eigenvalue problem
             eigvals, eigvecs = eigh(N1, N0_reg)
