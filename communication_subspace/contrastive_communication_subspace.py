@@ -126,37 +126,75 @@ class cCS:
             U_contrast, S_contrast, Vt_contrast = svd(contrast_cov, full_matrices=False)
             V_contrast = Vt_contrast.T
 
+            self.objective_ = "Cross-Cov(A) - alpha * Cross-Cov(B)"
+
         # the methods below need to be fixed with the new method
         elif self.method == 'ratio':
             flag_RQ = True
             # building N1 and N0 matrices for ratio method
+            
+            Ub, Sb, VbT = svd(cross_cov_B, full_matrices=False)
+
+            sqrtmBBt = Ub * Sb @ Ub.T
+            sqrtmBtB = VbT * Sb @ VbT.T
+
+            Sx = sqrtmBBt
+            Sy = sqrtmBtB
+
+
             temp_N1 = cross_cov_A
+            # temp_N0 = cross_cov_B
 
-            temp_N0 = cross_cov_B
-            squared_N0 = temp_N0 @ temp_N0.T
-            squared_N0T = temp_N0.T @ temp_N0
+            # squared_N0 = temp_N0 @ temp_N0.T
+            # squared_N0T = temp_N0.T @ temp_N0
+            
 
+            # TODO: [ ] fix the objective string here
             self.objective_ = "Cross-Cov(A) / Cross-Cov(B)"
 
         elif self.method == 'normalized_difference':
             flag_RQ = True
+            # building Sx and Sy
+            Ub, Sb, VbT = svd(cross_cov_B, full_matrices=False)
+
+            sqrtmBBt = Ub * Sb @ Ub.T
+            sqrtmBtB = VbT * Sb @ VbT.T
+
+            Sx = sqrtmBBt
+            Sy = sqrtmBtB
+            
             temp_N1 = cross_cov_A - cross_cov_B
-            temp_N0 = cross_cov_B
+            # temp_N0 = cross_cov_B
 
-            squared_N0 = temp_N0 @ temp_N0.T
-            squared_N0T = temp_N0.T @ temp_N0
+            # squared_N0 = temp_N0 @ temp_N0.T
+            # squared_N0T = temp_N0.T @ temp_N0
 
+            # TODO: [ ] fix the objective string here
             self.objective_ = "( Cross-Cov(A) - Cross-Cov(B) )/ Cross-Cov(B)"
 
         elif self.method == 'normalized_index':
             flag_RQ = True
-
-            temp_N1 = cross_cov_A - cross_cov_B
-            temp_N0 = cross_cov_A + cross_cov_B
-
-            squared_N0 = temp_N0 @ temp_N0.T
-            squared_N0T = temp_N0.T @ temp_N0
             
+            temp_N1 = cross_cov_A - cross_cov_B
+            # building Sx and Sy
+            # take notes on this later: A = UaSaVaT, so (AAt)^(1/2) = UaSaUat and (AtA)^(1/2) = VaSaVat
+            Ua, Sa, VaT = svd(cross_cov_A, full_matrices=False)
+            Ub, Sb, VbT = svd(cross_cov_B, full_matrices=False)
+
+            sqrtmAAt = Ua * Sa @ Ua.T
+            sqrtmBBt = Ub * Sb @ Ub.T
+            sqrtmAtA = VaT * Sa @ VaT.T
+            sqrtmBtB = VbT * Sb @ VbT.T
+
+            Sx = sqrtmAAt + sqrtmBBt
+            Sy = sqrtmAtA + sqrtmBtB
+
+            # temp_N0 = cross_cov_A + cross_cov_B
+
+            # squared_N0 = temp_N0 @ temp_N0.T
+            # squared_N0T = temp_N0.T @ temp_N0
+            
+            # TODO: [ ] fix the objective string here
             self.objective_ = "(Cross-Cov(A) - Cross-Cov(B)) / (Cross-Cov(A) + Cross-Cov(B))"
         else:
             raise ValueError(f"Unknown method '{self.method}' selected.")
@@ -166,8 +204,10 @@ class cCS:
             N1 = np.block([[np.zeros((m, m)), temp_N1],
                     [temp_N1.T, np.zeros((m, m))]])
             
-            N0 = np.block([[squared_N0, np.zeros((m, m))],
-                            [np.zeros((m, m)), squared_N0T]])
+            # N0 = np.block([[squared_N0, np.zeros((m, m))],
+                            # [np.zeros((m, m)), squared_N0T]])
+            N0 = np.block([[Sx, np.zeros((m, m))],
+                             [np.zeros((m, m)), Sy]])
             
             # Regularize N0 if needed
             # N0_reg = self._regularize(N0)
@@ -177,21 +217,24 @@ class cCS:
             # Solve generalized eigenvalue problem
             eigvals, eigvecs = eigh(N1, N0_reg)
 
+            # I'm removing the sqrtm of N0_reg because eigh already return in the correct space
             # get the sqrtm of N0_reg
-            evals, evecs = eigh(N0_reg)
-            M = evecs @ (np.sqrt(evals) * evecs.T)
-            Minv = np.linalg.pinv(M)
+            # evals, evecs = eigh(N0_reg)
+            # M = evecs @ (np.sqrt(evals) * evecs.T)
+            # M = (evecs * np.sqrt(evals)) @ evecs.T)
+            # Minv = np.linalg.pinv(M)
 
-            # Sort eigenvalues and eigenvectors in descending order (by absolute value)
+            # Sort eigenvalues and eigenvectors in descending order (by raw value)
             sorted_indices = np.argsort(eigvals)[::-1]
 
             eigvals_sorted = eigvals[sorted_indices]
-            feat_eigvecs_sorted = Minv @ eigvecs[:, sorted_indices]
+            # feat_eigvecs_sorted = Minv @ eigvecs[:, sorted_indices]
+            feat_eigvecs_sorted = eigvecs[:, sorted_indices]
 
-            # separate the U and V parts
+            # separate the U and V parts, throwing away the duplicates
             U_contrast = feat_eigvecs_sorted[:m, :m]
             V_contrast = feat_eigvecs_sorted[m:, :m]
-            S_contrast = eigvals_sorted
+            S_contrast = eigvals_sorted[:m]
             
         # Store results
         self.U_contrast = U_contrast
