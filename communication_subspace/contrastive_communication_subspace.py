@@ -1,312 +1,275 @@
 # -*- coding: utf-8 -*-
 
 """
-Set of classes to calculate contrastive communication subspace (cCS) using different objective functions
-    v1 : (Ra - alpha*Rb),
-    v2 : (Ra/Rb), 
-    v3 : (Ra-Rb)/Rb),
-    v4 : ((Ra-Rb)/(Ra+Rb)).
+Contrastive communication subspace (cCS) between two regions across two conditions.
 
-The algorthim assumes you put samples in the rows and features in the columns,
-as in n x p where n is the sample number and p is the feature number
+Given simultaneous recordings of region 1 (p features) and region 2 (q features) in
+condition A and condition B, cCS finds pairs of directions (u, v) whose coupling
+(cross-covariance) differs most between the conditions. Four objectives are available
+(A and B below are the cross-covariance matrices of the two conditions, p x q):
+    'difference'            : A - alpha * B                      (SVD)
+    'ratio'                 : A / B                              (generalized eigenproblem)
+    'normalized_difference' : (A - B) / B                        (generalized eigenproblem)
+    'normalized_index'      : (A - B) / (A + B)                  (generalized eigenproblem)
 
-The method fit returns the following fields:
-loadings_ : loadings of the gcPCs
-gcPCA_values_ : similar to eigenvalue, what is the gcPCA value according to the method you picked.
-Ra_scores_ : Ra projected into the gcPCA vectors (loadings_)
-Rb_scores_ : Rb projected into the gcPCA vectors (loadings_)
-objetive_function_ : Objective function based on the method you picked.
+Arrays are samples x features, i.e. (n_samples, n_features). Conditions may have
+different numbers of samples; region 1 and region 2 must have the same samples
+within a condition.
+
+Support basis
+-------------
+The problem is solved inside a "support basis": left singular vectors of [A B]
+(region 1) and of [A^T B^T] (region 2). Any direction with coupling in either
+condition, of either sign, lies inside it (a basis from the sum A + B would miss
+coupling that flips sign between conditions). By default the basis is truncated
+by numerical rank (condition number; ``basis_truncation='condition_number'``,
+tolerance ``max(shape) * eps`` like ``numpy.linalg.matrix_rank``).
+
+Noise floor (advanced, off by default)
+--------------------------------------
+``noise_floor`` ('none' by default; 'analytic', 'shuffle', or a number) lets users
+who want to control weakly coupled directions put a lower bound on the singular
+values that enter the denominators of the generalized objectives. With the
+default 'none' the denominators are used as estimated. See the class docstring.
+
+Attributes set by ``fit`` (trailing underscore = fitted):
+    region1_loadings_, region2_loadings_ : unit-norm loadings, (p, N_dim) and (q, N_dim),
+        expressed in the normalized space of the data used in ``fit``
+    contrast_values_ : objective value per component, (N_dim,)
+    region{1,2}_scores_cond{A,B} : fitted data projected on the loadings, (n_samples, N_dim)
+    region1_basis_, region2_basis_ : orthonormal support bases, (p, m1) and (q, m2)
+    basis_dims_ : (m1, m2)
+    noise_floor_ : (tau_A, tau_B), units of the cross-covariance used in the fit
+    N_dim : number of components returned, min(m1, m2)
+    objective_ : text description of the objective
+    meta_ : dict with parameters, seed and analysis version
+
 @author: Eliezyer de Oliveira
 """
 
-import numpy as np
+import copy
 import warnings
-from numpy.linalg import svd, norm, inv, cond
+
+import numpy as np
+from numpy.linalg import svd, norm
 from scipy.stats import zscore
-from scipy.linalg import eigh
+
+from ._linalg import floored_polar_roots, psd_inverse_sqrt_factor
+from ._noise_floor import (analytic_noise_floor, random_circular_shift,
+                           shuffle_noise_floor)
+
+ANALYSIS_VERSION = "cCS-0.2.0"
+
+_METHODS = ('difference', 'ratio', 'normalized_difference', 'normalized_index')
+_NOISE_FLOOR_MODES = ('analytic', 'shuffle', 'none')
+
 
 class cCS:
     """
     Contrastive Communication Subspace via Cross-Decomposition.
 
-    Parameters:
-    -----------
+    Parameters
+    ----------
     method : {'difference', 'ratio', 'normalized_difference', 'normalized_index'}
-        Method to compute contrastive subspace.
+        Contrastive objective (see module docstring).
     normalize : bool
-        If True, data will be normalized (z-score) before computation.
+        If True, each region in each condition is z-scored and scaled to unit
+        column norm before computation (cross-covariances become correlations).
     alpha : float
-        Parameter used only in the 'difference' method.
-    max_cond_number : float
-        Maximum allowed condition number for matrix inversion.
+        Weight of condition B in the 'difference' method.
+    max_cond_number : float or None
+        Deprecated and ignored; kept so old calls do not break.
+    basis_truncation : {'condition_number', 'noise_floor'}
+        How support-basis directions are selected.
+        'condition_number' (default): numerical rank only. Keep directions whose
+        singular value s_k satisfies s_k / s_max > condition_number_tol, i.e.
+        condition number below 1 / condition_number_tol.
+        'noise_floor': additionally drop directions whose singular value is below
+        sqrt(tau_A^2 + tau_B^2), with tau taken from ``noise_floor``. This is
+        conservative and can discard weak but real dimensions; it has no effect
+        when ``noise_floor='none'``.
+    condition_number_tol : float or None
+        Relative tolerance in (0, 1) for 'condition_number'. None (default) uses
+        the usual numerical-rank tolerance max(shape) * eps of
+        ``numpy.linalg.matrix_rank`` / MATLAB ``rank``.
+    truncate_basis : bool
+        Legacy switch. False is an alias of basis_truncation='condition_number'
+        (used for null fits on shuffled data).
+    max_basis_dim : int or None
+        Maximum number of support-basis dimensions kept per region (largest
+        singular values first); also caps ``N_dim``. None means no cap.
+    effective_n : None, float or (float, float)
+        Effective number of independent samples per condition for the 'analytic'
+        noise floor (use for autocorrelated data). None means the number of
+        samples.
+    n_shuffles : int
+        Number of circular shifts for the 'shuffle' noise floor and the default
+        for ``shuffle_null``.
+    random_state : int
+        Seed of the random generator used by the shuffle procedures.
+    noise_floor : {'none', 'analytic', 'shuffle'}, float or (float, float)
+        Advanced option, off by default. Controls a lower bound ("floor") on the
+        singular values of each condition's cross-covariance as they enter the
+        denominators of the generalized objectives ('ratio',
+        'normalized_difference', 'normalized_index'); it does not change the
+        numerator, the support basis (unless ``basis_truncation='noise_floor'``)
+        or the 'difference' method.
+        'none' (default): denominators are used as estimated; directions in which a
+        denominator is numerically zero (``condition_number_tol`` rule) are left
+        out of the solution.
+        'analytic': floor from a random-matrix estimate of the cross-covariance
+        estimation error, see ``_noise_floor``. It is a coarse, global estimate
+        that assumes independent samples and can penalize weak but real
+        directions, so compare against 'none' before relying on it.
+        'shuffle': floor from circularly shifted data (``n_shuffles`` shifts,
+        seeded).
+        A float, or a (tau_A, tau_B) pair, is used as given, in the units of the
+        cross-covariance R1^T R2 of the (normalized) data.
     """
 
-    """TO DO
-    [ ]add a method for doing fit for multiple alphas and returning multiple models """
-
-    def __init__(self, method='difference', normalize=True, alpha=1.0, max_cond_number=1e13):
+    # ------------------------------------------------------------------
+    # USER-FACING METHODS
+    # ------------------------------------------------------------------
+    def __init__(self, method='difference', normalize=True, alpha=1.0,
+                 max_cond_number=None, basis_truncation='condition_number',
+                 condition_number_tol=None, truncate_basis=True, max_basis_dim=None,
+                 effective_n=None, n_shuffles=50, random_state=0, noise_floor='none'):
+        if max_cond_number is not None:
+            warnings.warn("max_cond_number is deprecated and ignored; regularization is "
+                          "now controlled by noise_floor.", DeprecationWarning, stacklevel=2)
         self.method = method
         self.normalize = normalize
         self.alpha = alpha
         self.max_cond_number = max_cond_number
-
-    def _validate_and_normalize(self, X):
-        """Normalize data using z-score."""
-        if self.normalize:
-            print("Normalizing data using z-score.")
-            X_norm = zscore(X, axis=0)
-            return X_norm / norm(X_norm, axis=0)
-        return X
+        self.noise_floor = noise_floor
+        self.effective_n = effective_n
+        self.n_shuffles = n_shuffles
+        self.random_state = random_state
+        self.truncate_basis = truncate_basis
+        self.max_basis_dim = max_basis_dim
+        self.basis_truncation = basis_truncation
+        self.condition_number_tol = condition_number_tol
 
     def fit(self, region1_conditionA, region2_conditionA, region1_conditionB, region2_conditionB):
         """
-        Compute the contrastive subspace explicitly specifying each input.
+        Compute the contrastive subspace.
 
-        Parameters:
-        -----------
-        region1_conditionA : ndarray
-            Data from Region 1, Condition A.
-        region2_conditionA : ndarray
-            Data from Region 2, Condition A.
-        region1_conditionB : ndarray
-            Data from Region 1, Condition B.
-        region2_conditionB : ndarray
-            Data from Region 2, Condition B.
+        Parameters
+        ----------
+        region1_conditionA : ndarray, (n_samples_A, p)
+        region2_conditionA : ndarray, (n_samples_A, q)
+        region1_conditionB : ndarray, (n_samples_B, p)
+        region2_conditionB : ndarray, (n_samples_B, q)
+            Activity (e.g. firing rates); same units within a region.
 
-        Example:
-        --------
-        ccs.fit(
-            region1_conditionA=data_r1_A,
-            region2_conditionA=data_r2_A,
-            region1_conditionB=data_r1_B,
-            region2_conditionB=data_r2_B
-        )
+        Returns
+        -------
+        self : cCS
+            Fitted instance (loadings, scores and other fitted attributes set).
+
+        Example
+        -------
+        ccs = cCS(method='normalized_index').fit(r1_A, r2_A, r1_B, r2_B)
         """
+        data = self._normalize_all(region1_conditionA, region2_conditionA,
+                                   region1_conditionB, region2_conditionB)
+        self._fit_normalized(*data, floors=None)
+        return self
 
-        # Validate and normalize inputs
-        self.region1_condA = self._validate_and_normalize(region1_conditionA)
-        self.region2_condA = self._validate_and_normalize(region2_conditionA)
-        self.region1_condB = self._validate_and_normalize(region1_conditionB)
-        self.region2_condB = self._validate_and_normalize(region2_conditionB)
+    def score(self, region1_conditionA, region2_conditionA, region1_conditionB, region2_conditionB):
+        """
+        Evaluate the fitted components on held-out data.
 
-        self._check_shapes()
+        Each condition of the held-out data is normalized with its own statistics
+        (the same per-condition treatment ``fit`` applies). The objective is
+        evaluated in the full feature space with the fitted noise floor.
 
-        # Finding joint basis to compute contrastive covariance
-        self._find_joint_basis()
+        Parameters
+        ----------
+        region1_conditionA, region1_conditionB : ndarray, (n_samples, p)
+        region2_conditionA, region2_conditionB : ndarray, (n_samples, q)
 
-        # Calculating covariance matrices (projected into the joint basis)
-        n_samples_A = self.region1_condA.shape[0]
-        n_samples_B = self.region1_condB.shape[0]
-        cross_cov_A = (self.region1_condA@self.Uorig).T @ (self.region2_condA@self.Vorig) / (n_samples_A-1)
-        cross_cov_B = (self.region1_condB@self.Uorig).T @ (self.region2_condB@self.Vorig) / (n_samples_B-1)
+        Returns
+        -------
+        ndarray, (N_dim,)
+            Held-out objective value of each component, in the same units as
+            ``contrast_values_``.
+        """
+        data = self._normalize_all(region1_conditionA, region2_conditionA,
+                                   region1_conditionB, region2_conditionB)
+        region1_A, region2_A, region1_B, region2_B = data
+        cross_cov_A = region1_A.T @ region2_A
+        cross_cov_B = region1_B.T @ region2_B
+        loadings_1, loadings_2 = self.region1_loadings_, self.region2_loadings_
 
-        # Contrastive covariance based on selected method
-        self._compute_contrastive_covariance(cross_cov_A, cross_cov_B)
-
-        # Project loadings into the original space (and unit norm)
-        temp_region1_loadings = self.Uorig @ self.U_contrast
-        temp_region2_loadings = self.Vorig @ self.V_contrast
-        self.region1_loadings_ = temp_region1_loadings/norm(temp_region1_loadings, axis=0)
-        self.region2_loadings_ = temp_region2_loadings/norm(temp_region2_loadings, axis=0)
-
-        # Compute scores
-        self.region1_scores_condA = self.region1_condA @ self.region1_loadings_
-        self.region2_scores_condA = self.region2_condA @ self.region2_loadings_
-        self.region1_scores_condB = self.region1_condB @ self.region1_loadings_
-        self.region2_scores_condB = self.region2_condB @ self.region2_loadings_
-
-    def _compute_contrastive_covariance(self, cross_cov_A, cross_cov_B):
-        """Compute contrastive covariance based on method."""
-        flag_RQ = False
-        #TODO: [ ] figure out a better way to identify the rank to be extracted
-        m = self.N_dim
         if self.method == 'difference':
-            contrast_cov = cross_cov_A - self.alpha * cross_cov_B
-            self.objective_ = "Cov(A) - alpha * Cov(B)"
-            U_contrast, S_contrast, Vt_contrast = svd(contrast_cov, full_matrices=False)
-            V_contrast = Vt_contrast.T
+            numerator_matrix = cross_cov_A - self.alpha * cross_cov_B
+            return np.sum(loadings_1 * (numerator_matrix @ loadings_2), axis=0)
 
-            self.objective_ = "Cross-Cov(A) - alpha * Cross-Cov(B)"
+        numerator_matrix, Sx, Sy = self._generalized_terms(cross_cov_A, cross_cov_B, self.noise_floor_)
+        numerator = np.sum(loadings_1 * (numerator_matrix @ loadings_2), axis=0)
+        energy_1 = np.sum(loadings_1 * (Sx @ loadings_1), axis=0)
+        energy_2 = np.sum(loadings_2 * (Sy @ loadings_2), axis=0)
+        return numerator / np.sqrt(energy_1 * energy_2)
 
-        # the methods below need to be fixed with the new method
-        elif self.method == 'ratio':
-            flag_RQ = True
-            # building N1 and N0 matrices for ratio method
-            
-            Ub, Sb, VbT = svd(cross_cov_B, full_matrices=False)
+    def shuffle_null(self, region1_conditionA, region2_conditionA, region1_conditionB,
+                     region2_conditionB, n_shuffles=None, random_state=None):
+        """
+        Null distribution of ``contrast_values_`` from circular-shift surrogates.
 
-            sqrtmBBt = Ub * Sb @ Ub.T
-            sqrtmBtB = VbT * Sb @ VbT.T
+        In each shuffle, region 2 is circularly shifted in time (independently in
+        each condition, preserving each region's autocorrelation), which destroys
+        inter-regional coupling. The model is refit on the surrogate with the
+        fitted noise floors but without support-basis truncation, so the null
+        reflects the spectrum of unrelated data. The fitted model is not modified.
 
-            Sx = sqrtmBBt
-            Sy = sqrtmBtB
+        Parameters
+        ----------
+        region{1,2}_condition{A,B} : ndarray
+            The same data (shapes as in ``fit``) the model was fit on.
+        n_shuffles : int or None
+            Number of surrogates; None uses the constructor value.
+        random_state : int or None
+            Seed; None uses the constructor value.
 
+        Returns
+        -------
+        ndarray, (n_shuffles, N_dim)
+            Surrogate objective values for the leading ``N_dim`` components
+            (zero-padded if a surrogate has fewer components).
+        """
+        n_shuffles = self.n_shuffles if n_shuffles is None else n_shuffles
+        random_state = self.random_state if random_state is None else random_state
+        region1_A, region2_A, region1_B, region2_B = self._normalize_all(
+            region1_conditionA, region2_conditionA, region1_conditionB, region2_conditionB)
+        rng = np.random.default_rng(random_state)
 
-            temp_N1 = cross_cov_A
-            # temp_N0 = cross_cov_B
-
-            # squared_N0 = temp_N0 @ temp_N0.T
-            # squared_N0T = temp_N0.T @ temp_N0
-            
-
-            # TODO: [ ] fix the objective string here
-            self.objective_ = "Cross-Cov(A) / Cross-Cov(B)"
-
-        elif self.method == 'normalized_difference':
-            flag_RQ = True
-            # building Sx and Sy
-            Ub, Sb, VbT = svd(cross_cov_B, full_matrices=False)
-
-            sqrtmBBt = Ub * Sb @ Ub.T
-            sqrtmBtB = VbT * Sb @ VbT.T
-
-            Sx = sqrtmBBt
-            Sy = sqrtmBtB
-            
-            temp_N1 = cross_cov_A - cross_cov_B
-            # temp_N0 = cross_cov_B
-
-            # squared_N0 = temp_N0 @ temp_N0.T
-            # squared_N0T = temp_N0.T @ temp_N0
-
-            # TODO: [ ] fix the objective string here
-            self.objective_ = "( Cross-Cov(A) - Cross-Cov(B) )/ Cross-Cov(B)"
-
-        elif self.method == 'normalized_index':
-            flag_RQ = True
-            
-            temp_N1 = cross_cov_A - cross_cov_B
-            # building Sx and Sy
-            # take notes on this later: A = UaSaVaT, so (AAt)^(1/2) = UaSaUat and (AtA)^(1/2) = VaSaVat
-            Ua, Sa, VaT = svd(cross_cov_A, full_matrices=False)
-            Ub, Sb, VbT = svd(cross_cov_B, full_matrices=False)
-
-            sqrtmAAt = Ua * Sa @ Ua.T
-            sqrtmBBt = Ub * Sb @ Ub.T
-            sqrtmAtA = VaT * Sa @ VaT.T
-            sqrtmBtB = VbT * Sb @ VbT.T
-
-            Sx = sqrtmAAt + sqrtmBBt
-            Sy = sqrtmAtA + sqrtmBtB
-
-            # temp_N0 = cross_cov_A + cross_cov_B
-
-            # squared_N0 = temp_N0 @ temp_N0.T
-            # squared_N0T = temp_N0.T @ temp_N0
-            
-            # TODO: [ ] fix the objective string here
-            self.objective_ = "(Cross-Cov(A) - Cross-Cov(B)) / (Cross-Cov(A) + Cross-Cov(B))"
-        else:
-            raise ValueError(f"Unknown method '{self.method}' selected.")
-        
-        if flag_RQ:
-            # Building N1 and N0 matrices
-            N1 = np.block([[np.zeros((m, m)), temp_N1],
-                    [temp_N1.T, np.zeros((m, m))]])
-            
-            # N0 = np.block([[squared_N0, np.zeros((m, m))],
-                            # [np.zeros((m, m)), squared_N0T]])
-            N0 = np.block([[Sx, np.zeros((m, m))],
-                             [np.zeros((m, m)), Sy]])
-            
-            # Regularize N0 if needed
-            # N0_reg = self._regularize(N0)
-            eps = 1e-6 # TODO: the ._regularize method is not working well, need to figure out if cond number is too high
-            N0_reg = N0 + eps * np.eye(N0.shape[0])
-
-            # Solve generalized eigenvalue problem
-            eigvals, eigvecs = eigh(N1, N0_reg)
-
-            # I'm removing the sqrtm of N0_reg because eigh already return in the correct space
-            # get the sqrtm of N0_reg
-            # evals, evecs = eigh(N0_reg)
-            # M = evecs @ (np.sqrt(evals) * evecs.T)
-            # M = (evecs * np.sqrt(evals)) @ evecs.T)
-            # Minv = np.linalg.pinv(M)
-
-            # Sort eigenvalues and eigenvectors in descending order (by raw value)
-            sorted_indices = np.argsort(eigvals)[::-1]
-
-            eigvals_sorted = eigvals[sorted_indices]
-            # feat_eigvecs_sorted = Minv @ eigvecs[:, sorted_indices]
-            feat_eigvecs_sorted = eigvecs[:, sorted_indices]
-
-            # separate the U and V parts, throwing away the duplicates
-            U_contrast = feat_eigvecs_sorted[:m, :m]
-            V_contrast = feat_eigvecs_sorted[m:, :m]
-            S_contrast = eigvals_sorted[:m]
-            
-        # Store results
-        self.U_contrast = U_contrast
-        self.V_contrast = V_contrast
-        self.contrast_values_ = S_contrast
-    
-    def _find_joint_basis(self):
-        """Find joint basis across conditions."""
-        concatenated_region1 = np.concatenate((self.region1_condA, self.region1_condB), axis=0)
-        concatenated_region2 = np.concatenate((self.region2_condA, self.region2_condB), axis=0)
-        R1R2 = concatenated_region1.T @ concatenated_region2  # this is the cross-covariance
-        max_dim = int(np.min((self.region1_condA.shape[0], self.region2_condA.shape[0])))
-
-        # joint basis
-        U, S, Vt = svd(R1R2, full_matrices=False)
-
-        #tolerance for rank-deficiency
-        tol = max(R1R2.shape) * np.finfo(S.max()).eps
-        
-
-        if sum(S > tol) < max_dim:
-            warnings.warn('Input data is rank-deficient! Discarding dimensions.')
-            max_dim = sum(S > tol)  # the number of gcPCs we can return
-        
-        # Set number of dimensions to return (so far we don't need this because it is not the same as gcPCA)
-        # if sum(np.char.equal(self.method, ['difference', 'ratio', 'normalized_difference', 'normalized_index'])) & ~np.isinf(self.Ncalc):
-        #     warnings.warn('Ncalc is only relevant if using orthogonal communication subspace. Will calculate full set of communication subspace.')
-        #     print(str(max_dim) + ' dimensions will be returned.')
-        # elif sum(np.char.equal(self.method, ['v2.1', 'v3.1', 'v4.1'])):
-        #     max_dim = int(np.min((self.Ncalc, max_dim)))  # either the requested by user or maximum rank there can be
-        #     print(str(max_dim) + ' dimensions will be returned.')
-
-        V = Vt.T.copy()
-        self.N_dim = max_dim
-        self.Uorig = U[:, :max_dim]
-        self.Vorig = V[:, :max_dim]
-
-
-    def _regularize(self, matrix):
-        """Regularize matrix inversion if ill-conditioned."""
-        if cond(matrix) > self.max_cond_number:
-            warnings.warn('Matrix ill-conditioned; regularizing.')
-            regularization_term = np.eye(matrix.shape[0]) * np.max(matrix) / self.max_cond_number
-            return matrix + regularization_term
-        return matrix
-
-    def _check_shapes(self):
-        """Check that input arrays have compatible shapes."""
-        if self.region1_condA.shape[1] != self.region1_condB.shape[1]:
-            raise ValueError("Region 1 must have the same number of features in conditions A and B.")
-        if self.region2_condA.shape[1] != self.region2_condB.shape[1]:
-            raise ValueError("Region 2 must have the same number of features in conditions A and B.")
-        if self.region1_condA.shape[0] != self.region2_condA.shape[0]:
-            raise ValueError("Region 1 and 2 must have the same number of samples in conditions A.")
-        if self.region1_condB.shape[0] != self.region2_condB.shape[0]:
-            raise ValueError("Region 1 and 2 must have the same number of samples in conditions B.")
+        null_values = np.zeros((n_shuffles, self.N_dim))
+        for shuffle_index in range(n_shuffles):
+            surrogate = copy.copy(self)
+            surrogate.truncate_basis = False
+            surrogate._fit_normalized(
+                region1_A, random_circular_shift(region2_A, rng),
+                region1_B, random_circular_shift(region2_B, rng),
+                floors=self.noise_floor_)
+            kept = min(self.N_dim, surrogate.N_dim)
+            null_values[shuffle_index, :kept] = surrogate.contrast_values_[:kept]
+        return null_values
 
     def transform(self, *, region1_data, region2_data):
         """
         Project new data onto the computed contrastive subspace.
 
-        Parameters:
-        -----------
-        region1_data : ndarray
-            New data for Region 1.
-        region2_data : ndarray
-            New data for Region 2.
+        Parameters
+        ----------
+        region1_data : ndarray, (n_samples, p)
+        region2_data : ndarray, (n_samples, q)
+            Data must already be in the normalized space used for fitting.
 
-        Returns:
-        --------
+        Returns
+        -------
         tuple of ndarray
-            Projected data for Region 1 and Region 2.
+            Projected data, (n_samples, N_dim) for region 1 and for region 2.
         """
         region1_proj = region1_data @ self.region1_loadings_
         region2_proj = region2_data @ self.region2_loadings_
@@ -316,10 +279,10 @@ class cCS:
         """
         Fit the model and immediately return projected scores.
 
-        Returns:
-        --------
-        tuple of ndarray
-            Scores for Region 1 and Region 2 in both conditions.
+        Returns
+        -------
+        tuple of ndarray, each (n_samples, N_dim)
+            Scores for (region 1 A, region 2 A, region 1 B, region 2 B).
         """
         self.fit(
             region1_conditionA=region1_conditionA,
@@ -329,3 +292,265 @@ class cCS:
         )
         return (self.region1_scores_condA, self.region2_scores_condA,
                 self.region1_scores_condB, self.region2_scores_condB)
+
+    # ------------------------------------------------------------------
+    # HELPER METHODS (not part of the public interface)
+    # ------------------------------------------------------------------
+    def _validate_and_normalize(self, X):
+        """Z-score columns and scale to unit column norm if ``normalize``; (n, f) -> (n, f)."""
+        if self.normalize:
+            print("Normalizing data using z-score.")
+            X_norm = zscore(X, axis=0)
+            return X_norm / norm(X_norm, axis=0)
+        return X
+
+    def _normalize_all(self, region1_A, region2_A, region1_B, region2_B):
+        """Normalize the four arrays and check their shapes; returns the four arrays."""
+        data = tuple(self._validate_and_normalize(x)
+                     for x in (region1_A, region2_A, region1_B, region2_B))
+        self._check_shapes(*data)
+        return data
+
+    @staticmethod
+    def _check_shapes(region1_A, region2_A, region1_B, region2_B):
+        """Check that input arrays have compatible shapes."""
+        if region1_A.shape[1] != region1_B.shape[1]:
+            raise ValueError("Region 1 must have the same number of features in conditions A and B.")
+        if region2_A.shape[1] != region2_B.shape[1]:
+            raise ValueError("Region 2 must have the same number of features in conditions A and B.")
+        if region1_A.shape[0] != region2_A.shape[0]:
+            raise ValueError("Region 1 and 2 must have the same number of samples in conditions A.")
+        if region1_B.shape[0] != region2_B.shape[0]:
+            raise ValueError("Region 1 and 2 must have the same number of samples in conditions B.")
+
+    def _fit_normalized(self, region1_A, region2_A, region1_B, region2_B, floors):
+        """Fit on already-normalized data.
+
+        floors : None (estimate from the data) or (tau_A, tau_B).
+        """
+        if self.method not in _METHODS:
+            raise ValueError(f"Unknown method '{self.method}' selected.")
+        if self.max_basis_dim is not None and self.max_basis_dim < 1:
+            raise ValueError("max_basis_dim must be at least 1 (or None).")
+        self._validate_basis_truncation()
+        cross_cov_A = region1_A.T @ region2_A  # (p, q), sum over samples
+        cross_cov_B = region1_B.T @ region2_B
+        if floors is None:
+            floors = self._resolve_noise_floor(region1_A, region2_A, region1_B, region2_B)
+        self.noise_floor_ = floors
+
+        self.region1_basis_, self.region2_basis_ = self._find_support_basis(
+            cross_cov_A, cross_cov_B, floors)
+        self.basis_dims_ = (self.region1_basis_.shape[1], self.region2_basis_.shape[1])
+
+        projected_A = self.region1_basis_.T @ cross_cov_A @ self.region2_basis_  # (m1, m2)
+        projected_B = self.region1_basis_.T @ cross_cov_B @ self.region2_basis_
+        contrast_vectors_1, contrast_vectors_2 = self._compute_contrastive_covariance(
+            projected_A, projected_B, floors)
+
+        self._set_loadings_and_scores(contrast_vectors_1, contrast_vectors_2,
+                                      region1_A, region2_A, region1_B, region2_B)
+        self.meta_ = self._build_meta()
+
+    def _set_loadings_and_scores(self, contrast_vectors_1, contrast_vectors_2,
+                                 region1_A, region2_A, region1_B, region2_B):
+        """Map components back to feature space (unit norm) and project the fit data."""
+        loadings_1 = self.region1_basis_ @ contrast_vectors_1  # (p, N_dim)
+        loadings_2 = self.region2_basis_ @ contrast_vectors_2  # (q, N_dim)
+        self.region1_loadings_ = loadings_1 / norm(loadings_1, axis=0)
+        self.region2_loadings_ = loadings_2 / norm(loadings_2, axis=0)
+        self.region1_scores_condA = region1_A @ self.region1_loadings_
+        self.region2_scores_condA = region2_A @ self.region2_loadings_
+        self.region1_scores_condB = region1_B @ self.region1_loadings_
+        self.region2_scores_condB = region2_B @ self.region2_loadings_
+
+    def _build_meta(self):
+        """Metadata describing how the fitted result was produced."""
+        return {
+            'generated_by': 'communication_subspace.cCS',
+            'analysis_version': ANALYSIS_VERSION,
+            'method': self.method,
+            'normalize': self.normalize,
+            'alpha': self.alpha,
+            'noise_floor': self.noise_floor,
+            'noise_floor_values': self.noise_floor_,
+            'effective_n': self.effective_n,
+            'n_shuffles': self.n_shuffles,
+            'random_state': self.random_state,
+            'truncate_basis': self.truncate_basis,
+            'basis_truncation': self._resolved_basis_truncation(),
+            'condition_number_tol': self.condition_number_tol,
+            'max_basis_dim': self.max_basis_dim,
+            'basis_dims': self.basis_dims_,
+            'units': 'cross-covariance of normalized data (correlation units if normalize=True)',
+        }
+
+    # ---- noise floor -------------------------------------------------
+    def _resolve_noise_floor(self, region1_A, region2_A, region1_B, region2_B):
+        """Return (tau_A, tau_B) in the units of R1^T R2 (see ``noise_floor`` parameter)."""
+        spec = self.noise_floor
+        if isinstance(spec, str):
+            if spec not in _NOISE_FLOOR_MODES:
+                raise ValueError(f"Unknown noise_floor '{spec}'; use one of {_NOISE_FLOOR_MODES}, "
+                                 "a float, or a (tau_A, tau_B) pair.")
+            if spec == 'none':
+                return (0.0, 0.0)
+            if spec == 'analytic':
+                return self._analytic_floors(region1_A, region2_A, region1_B, region2_B)
+            return self._shuffle_floors(region1_A, region2_A, region1_B, region2_B)
+        floors = (spec, spec) if np.isscalar(spec) else tuple(spec)
+        if len(floors) != 2 or min(floors) < 0:
+            raise ValueError("noise_floor must be a non-negative float or a pair of them.")
+        return (float(floors[0]), float(floors[1]))
+
+    def _analytic_floors(self, region1_A, region2_A, region1_B, region2_B):
+        """Analytic noise floor of each condition from sample counts and column spread."""
+        if self.effective_n is None:
+            effective = (None, None)
+        elif np.isscalar(self.effective_n):
+            effective = (self.effective_n, self.effective_n)
+        else:
+            effective = tuple(self.effective_n)
+        floors = []
+        for region1, region2, effective_n in ((region1_A, region2_A, effective[0]),
+                                              (region1_B, region2_B, effective[1])):
+            floors.append(analytic_noise_floor(
+                region1.shape[0], region1.shape[1], region2.shape[1],
+                self._rms_column_std(region1), self._rms_column_std(region2), effective_n))
+        return tuple(floors)
+
+    def _shuffle_floors(self, region1_A, region2_A, region1_B, region2_B):
+        """Circular-shift noise floor of each condition (seeded)."""
+        rng = np.random.default_rng(self.random_state)
+        return (shuffle_noise_floor(region1_A, region2_A, self.n_shuffles, rng),
+                shuffle_noise_floor(region1_B, region2_B, self.n_shuffles, rng))
+
+    @staticmethod
+    def _rms_column_std(data):
+        """Root-mean-square of the column standard deviations; (n, f) -> float."""
+        return float(np.sqrt(np.mean(np.var(data, axis=0))))
+
+    # ---- support basis ------------------------------------------------
+    def _resolved_basis_truncation(self):
+        """'noise_floor' or 'condition_number' (truncate_basis=False means the latter)."""
+        if not self.truncate_basis:
+            return 'condition_number'
+        return self.basis_truncation
+
+    def _validate_basis_truncation(self):
+        """Raise ValueError for an unknown basis_truncation or an invalid tolerance."""
+        if self.basis_truncation not in ('noise_floor', 'condition_number'):
+            raise ValueError("basis_truncation must be 'noise_floor' or 'condition_number'.")
+        tolerance = self.condition_number_tol
+        if tolerance is not None and not 0.0 < tolerance < 1.0:
+            raise ValueError("condition_number_tol must be in (0, 1) or None.")
+
+    def _find_support_basis(self, cross_cov_A, cross_cov_B, floors):
+        """Orthonormal bases of the coupling support of either condition.
+
+        Region 1: left singular vectors of [A B]  (p x 2q).
+        Region 2: left singular vectors of [A^T B^T]  (q x 2p).
+        If basis_truncation is 'noise_floor', directions with singular value below
+        sqrt(tau_A^2 + tau_B^2) (an upper bound on the noise edge of the
+        concatenation) are dropped. At most ``max_basis_dim`` leading directions
+        are kept per region.
+
+        Returns
+        -------
+        (ndarray (p, m1), ndarray (q, m2))
+        """
+        use_noise_floor = self._resolved_basis_truncation() == 'noise_floor'
+        threshold = float(np.hypot(*floors)) if use_noise_floor else 0.0
+        basis_1 = self._leading_left_singular_vectors(np.hstack([cross_cov_A, cross_cov_B]), threshold)
+        basis_2 = self._leading_left_singular_vectors(np.hstack([cross_cov_A.T, cross_cov_B.T]), threshold)
+        return basis_1, basis_2
+
+    def _leading_left_singular_vectors(self, matrix, threshold):
+        """Left singular vectors with singular value above ``threshold`` and above
+        the numerical rank tolerance max(shape) * eps * s_max, at most
+        ``max_basis_dim`` of them (largest singular values first)."""
+        left_vectors, singular_values, _ = svd(matrix, full_matrices=False)
+        relative_tolerance = (self.condition_number_tol if self.condition_number_tol is not None
+                              else max(matrix.shape) * np.finfo(float).eps)
+        rank_tolerance = relative_tolerance * singular_values.max()
+        kept = singular_values > max(threshold, rank_tolerance)
+        if not np.any(kept):
+            if self._resolved_basis_truncation() == 'noise_floor':
+                raise ValueError("No coupling above the noise floor in either condition; "
+                                 "lower the noise floor (noise_floor='none' or a smaller value), "
+                                 "use basis_truncation='condition_number', or use more data.")
+            raise ValueError("The cross-covariance of both conditions is numerically zero.")
+        kept_vectors = left_vectors[:, kept]  # singular values are sorted descending
+        return kept_vectors if self.max_basis_dim is None else kept_vectors[:, :self.max_basis_dim]
+
+    # ---- contrastive covariance --------------------------------------
+    def _generalized_terms(self, cross_cov_A, cross_cov_B, floors):
+        """Numerator matrix and denominator matrices (Sx, Sy) of the ratio objectives.
+
+        Works on any pair of cross-covariances (in a basis or in the full space).
+        Returns (C1, Sx, Sy) with shapes (a, b), (a, a), (b, b).
+        """
+        floor_A, floor_B = floors
+        sqrt_BBt, sqrt_BtB = floored_polar_roots(cross_cov_B, floor_B)
+        if self.method == 'ratio':
+            return cross_cov_A, sqrt_BBt, sqrt_BtB
+        if self.method == 'normalized_difference':
+            return cross_cov_A - cross_cov_B, sqrt_BBt, sqrt_BtB
+        # normalized_index: both conditions in the denominator
+        sqrt_AAt, sqrt_AtA = floored_polar_roots(cross_cov_A, floor_A)
+        return cross_cov_A - cross_cov_B, sqrt_AAt + sqrt_BBt, sqrt_AtA + sqrt_BtB
+
+    def _compute_contrastive_covariance(self, projected_A, projected_B, floors):
+        """Solve the contrastive problem inside the support basis.
+
+        projected_A, projected_B : ndarray (m1, m2), cross-covariances in the basis.
+        Sets contrast_values_, objective_, N_dim.
+
+        Returns
+        -------
+        (ndarray (m1, N_dim), ndarray (m2, N_dim)) : component vectors in the basis.
+        """
+        if self.method == 'difference':
+            self.objective_ = "Cross-Cov(A) - alpha * Cross-Cov(B)"
+            U, S, Vt = svd(projected_A - self.alpha * projected_B, full_matrices=False)
+            vectors_1, vectors_2, values = U, Vt.T, S
+        else:
+            vectors_1, vectors_2, values = self._solve_generalized(projected_A, projected_B, floors)
+        self.N_dim = values.size
+        self.contrast_values_ = values
+        return vectors_1, vectors_2
+
+    def _solve_generalized(self, projected_A, projected_B, floors):
+        """Solve N1 z = lambda N0 z with N1 = [[0, C], [C^T, 0]], N0 = blockdiag(Sx, Sy), z = [u; v].
+
+        Because N0 is block diagonal this is the SVD of the whitened numerator
+        Sx^(-1/2) C Sy^(-1/2): the singular values are the positive eigenvalues
+        (components with coupling larger in A than in B) and u = Sx^(-1/2) a,
+        v = Sy^(-1/2) b for the singular vectors (a, b). Sx and Sy are inverted on
+        their numerical range only (relative eigenvalue tolerance
+        ``condition_number_tol``, default max(shape) * eps); directions in which a
+        denominator is numerically zero are left out and no ridge is added.
+
+        Returns
+        -------
+        (ndarray (m1, k), ndarray (m2, k), ndarray (k,)) with
+        k = min(rank(Sx), rank(Sy)), values in decreasing order.
+        """
+        self.objective_ = {
+            'ratio': "Cross-Cov(A) / Cross-Cov(B)",
+            'normalized_difference': "(Cross-Cov(A) - Cross-Cov(B)) / Cross-Cov(B)",
+            'normalized_index': "(Cross-Cov(A) - Cross-Cov(B)) / (Cross-Cov(A) + Cross-Cov(B))",
+        }[self.method]
+        numerator, Sx, Sy = self._generalized_terms(projected_A, projected_B, floors)
+        factor_x = psd_inverse_sqrt_factor(Sx, self._relative_rank_tolerance(Sx.shape[0]))
+        factor_y = psd_inverse_sqrt_factor(Sy, self._relative_rank_tolerance(Sy.shape[0]))
+
+        whitened_numerator = factor_x.T @ numerator @ factor_y  # (r1, r2)
+        U, S, Vt = svd(whitened_numerator, full_matrices=False)
+        return factor_x @ U, factor_y @ Vt.T, S
+
+    def _relative_rank_tolerance(self, size):
+        """Relative tolerance of the numerical-rank rule (condition_number_tol or max(shape) * eps)."""
+        if self.condition_number_tol is not None:
+            return self.condition_number_tol
+        return size * np.finfo(float).eps
