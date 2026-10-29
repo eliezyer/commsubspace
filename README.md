@@ -1,12 +1,10 @@
-# commsubspace
+# contrastive communication subspace
 
-Tools for studying **communication subspaces** between two neural populations (region 1 and region 2):
+Python code for **contrastive communication subspace** and also implementations of regular communication subspace (CS) analysis between two neural populations (region 1 and region 2):
 
-- `CrossDecomposition` - CCA (`method='correlation'`) and PLS-SVD (`method='covariance'`).
-- `ReducedRankRegress` - reduced-rank regression (RRR) from region 1 to region 2.
-- `cCS` - **contrastive communication subspace**: finds pairs of directions whose coupling between the two
-  regions differs most between two conditions (A and B). Objectives: `'difference'`, `'ratio'`,
-  `'normalized_difference'` and `'normalized_index'`.
+- `ReducedRankRegress` - reduced-rank regression (RRR) from region 1 to region 2. The original method used for CS in Semedo et al., 2019
+- `CrossDecomposition` - CCA (`method='correlation'`) and PLS-SVD (`method='covariance'`). Other ways of achieving CS
+- `cCS` - **contrastive communication subspace**: finds pairs of directions whose coupling between the two regions differs most between two conditions (A and B). Objectives: `'difference'`, `'ratio'`, `'normalized_difference'` and `'normalized_index'`.
 
 All data arrays are `(n_samples, n_features)`.
 
