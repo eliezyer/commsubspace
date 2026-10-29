@@ -1,7 +1,0 @@
-LICENSE
-setup.py
-generalized_contrastive_CCA.egg-info/PKG-INFO
-generalized_contrastive_CCA.egg-info/SOURCES.txt
-generalized_contrastive_CCA.egg-info/dependency_links.txt
-generalized_contrastive_CCA.egg-info/requires.txt
-generalized_contrastive_CCA.egg-info/top_level.txt

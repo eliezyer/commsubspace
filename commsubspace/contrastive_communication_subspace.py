@@ -367,7 +367,7 @@ class cCS:
     def _build_meta(self):
         """Metadata describing how the fitted result was produced."""
         return {
-            'generated_by': 'communication_subspace.cCS',
+            'generated_by': 'commsubspace.cCS',
             'analysis_version': ANALYSIS_VERSION,
             'method': self.method,
             'normalize': self.normalize,
