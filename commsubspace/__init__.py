@@ -5,6 +5,6 @@ from .communication_subspace import CrossDecomposition, ReducedRankRegress
 from .contrastive_communication_subspace import cCS
 
 # Keep in sync with ``version`` in pyproject.toml (checked by tests/test_packaging.py).
-__version__ = "0.1.0"
+__version__ = "0.3.0"
 
 __all__ = ["cCS", "CrossDecomposition", "ReducedRankRegress", "__version__"]
