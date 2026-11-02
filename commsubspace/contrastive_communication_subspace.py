@@ -20,8 +20,7 @@ Support basis
 -------------
 The problem is solved inside a "support basis": left singular vectors of [A B]
 (region 1) and of [A^T B^T] (region 2). Any direction with coupling in either
-condition, of either sign, lies inside it (a basis from the sum A + B would miss
-coupling that flips sign between conditions). By default the basis is truncated
+condition, of either sign, lies inside it. By default the basis is truncated
 by numerical rank (condition number; ``basis_truncation='condition_number'``,
 tolerance ``max(shape) * eps`` like ``numpy.linalg.matrix_rank``).
 
@@ -35,7 +34,13 @@ default 'none' the denominators are used as estimated. See the class docstring.
 Attributes set by ``fit`` (trailing underscore = fitted):
     region1_loadings_, region2_loadings_ : unit-norm loadings, (p, N_dim) and (q, N_dim),
         expressed in the normalized space of the data used in ``fit``
-    contrast_values_ : objective value per component, (N_dim,)
+    contrast_values_, sigma_ : objective value per component (sigma), (N_dim,); same array
+    dominance_ : (|a| - |b|) / (|a| + |b|) per component, (N_dim,), in [-1, 1], where
+        a = u^T A v and b = u^T B v are its couplings in A and B (normalized data);
+        > 0: coupling stronger in A, < 0: stronger in B
+    sign_reversal_ : bool, (N_dim,); True where a * b < 0 (coupling flips sign between
+        conditions; dominance_ is then near 0 although sigma can be large)
+    All component-wise attributes are sorted by dominance_, descending (A-dominant first).
     region{1,2}_scores_cond{A,B} : fitted data projected on the loadings, (n_samples, N_dim)
     region1_basis_, region2_basis_ : orthonormal support bases, (p, m1) and (q, m2)
     basis_dims_ : (m1, m2)
@@ -58,7 +63,7 @@ from ._linalg import floored_polar_roots, psd_inverse_sqrt_factor
 from ._noise_floor import (analytic_noise_floor, random_circular_shift,
                            shuffle_noise_floor)
 
-ANALYSIS_VERSION = "cCS-0.2.0"
+ANALYSIS_VERSION = "cCS-0.3.0"  # 0.3.0: components sorted by dominance_ instead of contrast value
 
 _METHODS = ('difference', 'ratio', 'normalized_difference', 'normalized_index')
 _NOISE_FLOOR_MODES = ('analytic', 'shuffle', 'none')
@@ -235,7 +240,8 @@ class cCS:
         Returns
         -------
         ndarray, (n_shuffles, N_dim)
-            Surrogate objective values for the leading ``N_dim`` components
+            Surrogate objective values (sigma) for the first ``N_dim`` components,
+            each surrogate sorted by its own ``dominance_`` like the fit
             (zero-padded if a surrogate has fewer components).
         """
         n_shuffles = self.n_shuffles if n_shuffles is None else n_shuffles
@@ -354,7 +360,8 @@ class cCS:
 
     def _set_loadings_and_scores(self, contrast_vectors_1, contrast_vectors_2,
                                  region1_A, region2_A, region1_B, region2_B):
-        """Map components back to feature space (unit norm) and project the fit data."""
+        """Map components back to feature space (unit norm), project the fit data, and
+        sort all components by ``dominance_`` (A-dominant first, B-dominant last)."""
         loadings_1 = self.region1_basis_ @ contrast_vectors_1  # (p, N_dim)
         loadings_2 = self.region2_basis_ @ contrast_vectors_2  # (q, N_dim)
         self.region1_loadings_ = loadings_1 / norm(loadings_1, axis=0)
@@ -363,6 +370,20 @@ class cCS:
         self.region2_scores_condA = region2_A @ self.region2_loadings_
         self.region1_scores_condB = region1_B @ self.region1_loadings_
         self.region2_scores_condB = region2_B @ self.region2_loadings_
+
+        # Coupling of each component in A and B (u^T A v, u^T B v), from the scores.
+        coupling_A = np.sum(self.region1_scores_condA * self.region2_scores_condA, axis=0)
+        coupling_B = np.sum(self.region1_scores_condB * self.region2_scores_condB, axis=0)
+        self.dominance_ = (np.abs(coupling_A) - np.abs(coupling_B)) / (np.abs(coupling_A) + np.abs(coupling_B))
+        self.sign_reversal_ = coupling_A * coupling_B < 0
+
+        # Reorder every component-wise output by dominance, descending.
+        order = np.argsort(-self.dominance_, kind='stable')
+        for name in ('region1_loadings_', 'region2_loadings_', 'region1_scores_condA', 'region2_scores_condA',
+                     'region1_scores_condB', 'region2_scores_condB', 'contrast_values_', 'dominance_',
+                     'sign_reversal_'):
+            setattr(self, name, getattr(self, name)[..., order])
+        self.sigma_ = self.contrast_values_
 
     def _build_meta(self):
         """Metadata describing how the fitted result was produced."""
