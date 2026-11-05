@@ -49,6 +49,9 @@ Attributes set by ``fit`` (trailing underscore = fitted):
         > 0: coupling stronger in A, < 0: stronger in B
     sign_reversal_ : bool, (N_dim,); True where a * b < 0 (coupling flips sign between
         conditions; dominance_ is then near 0 although sigma can be large)
+    signed_sigma_ : sigma * sign(dominance_) per component, (N_dim,), units of sigma;
+        the sort key of the components (non-increasing): > 0 for A-dominant,
+        < 0 for B-dominant components
     All component-wise attributes are sorted by sigma * sign(dominance_), descending
         (A-dominant first by sigma, B-dominant last; see "Component order").
     region{1,2}_scores_cond{A,B} : fitted data projected on the loadings, (n_samples, N_dim)
@@ -399,6 +402,7 @@ class cCS:
                      'sign_reversal_'):
             setattr(self, name, getattr(self, name)[..., order])
         self.sigma_ = self.contrast_values_
+        self.signed_sigma_ = self.contrast_values_ * np.sign(self.dominance_)  # (N_dim,) sort key, in fitted order
 
     def _build_meta(self):
         """Metadata describing how the fitted result was produced."""
