@@ -69,10 +69,11 @@ import copy
 import warnings
 
 import numpy as np
-from numpy.linalg import svd, norm
+from numpy.linalg import norm
 from scipy.stats import zscore
 
 from ._linalg import floored_polar_roots, psd_inverse_sqrt_factor
+from ._linalg import robust_svd as svd  # numpy's SVD, with the classical routine as fallback
 from ._noise_floor import (analytic_noise_floor, random_circular_shift,
                            shuffle_noise_floor)
 
