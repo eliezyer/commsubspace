@@ -16,6 +16,7 @@ import pytest
 
 import commsubspace
 from commsubspace import CrossDecomposition, ReducedRankRegress, cCS
+from commsubspace import _floor_selection as selection
 from commsubspace import _linalg, _noise_floor
 from commsubspace import communication_subspace, contrastive_communication_subspace
 
@@ -150,7 +151,7 @@ def test_numerical_rank_is_numpys_rule_and_survives_a_failing_fast_routine(matri
 # ---------------------------------------------------------------- every fit of the package
 @pytest.mark.parametrize("module", [communication_subspace, contrastive_communication_subspace, _noise_floor])
 def test_no_module_calls_an_unguarded_decomposition(module):
-    """Outside ``_linalg`` no code calls LAPACK directly."""
+    """Outside ``_linalg`` (and the guarded fast path of ``_floor_selection``) no code calls LAPACK directly."""
     source = inspect.getsource(module)
     assert [call for call in UNGUARDED_CALLS if call in source] == []
 
@@ -170,6 +171,18 @@ def test_ccs_fits_the_same_when_the_fast_routines_fail(data, settings, request):
     same_up_to_sign(found.region2_loadings_[:, :2], expected.region2_loadings_[:, :2], atol=1e-6)
 
 
+def test_the_floor_chosen_by_cross_validation_is_the_same_and_no_candidate_is_dropped(data, request):
+    settings = dict(method="normalized_index", noise_floor="cv", cv_folds=3, cv_multipliers=(0.5, 2.0, 8.0),
+                    max_basis_dim=5)                           # a truncated basis is solved by the package's solver
+    expected = fitted(cCS(**settings), data)
+    request.getfixturevalue("fast_routines_fail")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)         # "left out of the choice" would be an error here
+        found = cCS(**settings).fit(*data)
+    assert found.noise_floor_multiplier_ == expected.noise_floor_multiplier_
+    np.testing.assert_allclose(found.cv_results_["score"], expected.cv_results_["score"], atol=1e-8)
+
+
 @pytest.mark.parametrize("method", ["covariance", "correlation"])
 def test_cross_decomposition_fits_the_same_when_the_fast_routines_fail(data, method, request):
     expected = CrossDecomposition(method=method).fit(data[0], data[1])
@@ -187,6 +200,18 @@ def test_reduced_rank_regression_fits_the_same_when_the_fast_routines_fail(data,
     found = ReducedRankRegress(rank=2).fit(data[0], data[1])
     assert refused
     np.testing.assert_allclose(found.B, expected.B, atol=1e-8)
+
+
+def test_a_decomposition_that_fails_while_the_basis_is_sought_is_reported(data, monkeypatch):
+    """``LinAlgError`` is a ``ValueError``: it must not be taken for "the data span no basis" and pass silently."""
+    assert issubclass(np.linalg.LinAlgError, ValueError)
+
+    def refuse(self, *args):
+        raise np.linalg.LinAlgError("SVD did not converge")
+    monkeypatch.setattr(cCS, "_find_support_basis", refuse)
+    covariances = [data[0].T @ data[1], data[2].T @ data[3]]
+    with pytest.warns(RuntimeWarning, match="left out"):
+        assert selection._in_support_basis(cCS(method="normalized_index"), covariances, (1.0, 1.0)) is None
 
 
 def test_the_version_is_unchanged_by_this_module():

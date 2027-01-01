@@ -26,11 +26,12 @@ tolerance ``max(shape) * eps`` like ``numpy.linalg.matrix_rank``).
 
 Noise floor (on by default)
 ---------------------------
-``noise_floor`` ('analytic' by default; 'shuffle', 'none', or a number) puts a lower
-bound on the singular values that enter the denominators of the generalized
+``noise_floor`` ('analytic' by default; 'shuffle', 'none', 'cv', or a number) puts a
+lower bound on the singular values that enter the denominators of the generalized
 objectives, so directions that are pure noise in one condition cannot reach large
-contrast values. With 'none' the denominators are used as estimated. See the
-class docstring.
+contrast values. With 'none' the denominators are used as estimated. With 'cv' the
+floor is chosen for the data at hand, by cross-validation among multiples of the
+analytic floor (see ``_floor_selection``). See the class docstring.
 
 Component order
 ---------------
@@ -58,6 +59,8 @@ Attributes set by ``fit`` (trailing underscore = fitted):
     region1_basis_, region2_basis_ : orthonormal support bases, (p, m1) and (q, m2)
     basis_dims_ : (m1, m2)
     noise_floor_ : (tau_A, tau_B), units of the cross-covariance used in the fit
+    noise_floor_multiplier_, cv_results_ : only with ``noise_floor='cv'``: the chosen multiple
+        of the analytic floor, and the held-out coupling of every candidate (see the class docstring)
     N_dim : number of components returned, min(m1, m2)
     objective_ : text description of the objective
     meta_ : dict with parameters, seed and analysis version
@@ -72,6 +75,7 @@ import numpy as np
 from numpy.linalg import norm
 from scipy.stats import zscore
 
+from ._floor_selection import best_candidate, cross_validate
 from ._linalg import floored_polar_roots, psd_inverse_sqrt_factor
 from ._linalg import robust_svd as svd  # numpy's SVD, with the classical routine as fallback
 from ._noise_floor import (analytic_noise_floor, random_circular_shift,
@@ -129,7 +133,7 @@ class cCS:
         for ``shuffle_null``.
     random_state : int
         Seed of the random generator used by the shuffle procedures.
-    noise_floor : {'analytic', 'shuffle', 'none'}, float or (float, float)
+    noise_floor : {'analytic', 'shuffle', 'none', 'cv'}, float or (float, float)
         Lower bound ("floor") on the singular values of each condition's
         cross-covariance as they enter the denominators of the generalized
         objectives ('ratio', 'normalized_difference', 'normalized_index'); it does
@@ -147,6 +151,69 @@ class cCS:
         seeded).
         A float, or a (tau_A, tau_B) pair, is used as given, in the units of the
         cross-covariance R1^T R2 of the (normalized) data.
+        'cv': the floor is chosen by cross-validation among multiples of the analytic
+        floor (``cv_multipliers``). Each condition is cut into ``cv_folds`` contiguous
+        blocks of rows, so rows must be in temporal order. For every fold and candidate,
+        the components are fitted on the rows outside the held-out block (scaled with
+        their own statistics if ``normalize``) and the first ``cv_components`` of them
+        are scored on the block: the correlation between the scores of region 1 and of
+        region 2, in condition A and in condition B. The score of a candidate is the
+        size of its mean coupling in A minus the size of its mean coupling in B
+        (``cv_score``). The candidate with the largest
+        score is used for the fit on all the data; among candidates with the same
+        score, the largest floor (floors above every singular value in every fold all
+        give the components of no normalization, and ``numpy.inf`` is the one that also
+        does so on all the data). The result is that of a loop of fits over folds and
+        candidates, at a small fraction of its cost (the sums of the data and the
+        decompositions are shared). Where that loop has no answer: a unit that is
+        constant in the training rows of a fold has weight 0 in that fold, and a
+        held-out block in which the scores of a component do not vary counts as no
+        coupling (0), with a warning. Not for method='difference'.
+    cv_folds : int
+        Number of contiguous held-out blocks per condition (``noise_floor='cv'``);
+        a block must have at least 3 rows.
+    cv_gap : int or (int, int)
+        Number of rows left out of the training rows on each side of the held-out
+        block; use it when neighbouring rows are correlated (smoothed or slow signals,
+        rows of one trial). A pair gives the number for condition A and for condition B,
+        for conditions whose trials have unequal numbers of rows.
+    cv_multipliers : sequence of float or None
+        Candidates, in multiples of the analytic floor of each condition (which takes
+        ``effective_n`` into account). ``numpy.inf`` stands for no normalization at
+        all: the components are then the singular vectors of the numerator (for
+        'normalized_index' and 'normalized_difference' those of method='difference'
+        with alpha=1). 0 stands for no floor. None (default) uses 0.25, 0.5, 1, 1.5,
+        2, 3, 4, 6, 8, 12, 16, 24, 32, 64 and ``numpy.inf``.
+    cv_components : int
+        Number of leading components whose held-out coupling is averaged in the score.
+        Every fold must give that many components with contrast.
+    cv_score : 'absolute' or 'signed'
+        How the held-out coupling becomes the score of a candidate. 'absolute' (default):
+        the absolute value of the mean coupling in A over the folds, minus that in B,
+        averaged over the components. Coupling in B counts against a candidate whatever
+        its sign; the mean over the folds is taken first, so that coupling whose sign
+        changes from block to block counts as none. 'signed': the mean of the coupling
+        in A minus that in B. The objective of cCS is a difference of cross-covariances,
+        so a component can have coupling of opposite sign in the two conditions; the
+        signed score counts that as twice the coupling, the absolute score as none.
+
+    With ``noise_floor='cv'``, ``fit`` also sets
+        noise_floor_multiplier_ : float, the chosen candidate in multiples of the
+            analytic floor. If it is ``numpy.inf`` (no normalization), ``noise_floor_``
+            holds the largest singular value of each cross-covariance, which is the
+            smallest floor that normalizes nothing.
+        cv_results_ : dict with
+            'multipliers' (n_candidates,);
+            'floors' (n_candidates, 2), tau_A and tau_B of each candidate for the fit
+            on all the data;
+            'coupling_A' and 'coupling_B' (cv_folds, n_candidates, cv_components),
+            the held-out correlation between the two regions' scores;
+            'score' (n_candidates,), the score of each candidate, see ``cv_score``
+            (NaN for a candidate that could not be fitted in every fold,
+            or that gave fewer components with contrast than ``cv_components``; such a
+            candidate is not chosen).
+        ``meta_`` then also holds the chosen multiple and the cross-validation settings
+        (``numpy.inf`` is kept as a float).
     """
 
     # ------------------------------------------------------------------
@@ -155,7 +222,8 @@ class cCS:
     def __init__(self, method='difference', normalize=True, alpha=1.0,
                  max_cond_number=None, basis_truncation='condition_number',
                  condition_number_tol=None, truncate_basis=True, max_basis_dim=None,
-                 effective_n=None, n_shuffles=50, random_state=0, noise_floor='analytic'):
+                 effective_n=None, n_shuffles=50, random_state=0, noise_floor='analytic',
+                 cv_folds=5, cv_gap=0, cv_multipliers=None, cv_components=1, cv_score='absolute'):
         if max_cond_number is not None:
             warnings.warn("max_cond_number is deprecated and ignored; regularization is "
                           "now controlled by noise_floor.", DeprecationWarning, stacklevel=2)
@@ -171,6 +239,11 @@ class cCS:
         self.max_basis_dim = max_basis_dim
         self.basis_truncation = basis_truncation
         self.condition_number_tol = condition_number_tol
+        self.cv_folds = cv_folds
+        self.cv_gap = cv_gap
+        self.cv_multipliers = cv_multipliers
+        self.cv_components = cv_components
+        self.cv_score = cv_score
 
     def fit(self, region1_conditionA, region2_conditionA, region1_conditionB, region2_conditionB):
         """
@@ -195,7 +268,10 @@ class cCS:
         """
         data = self._normalize_all(region1_conditionA, region2_conditionA,
                                    region1_conditionB, region2_conditionB)
-        self._fit_normalized(*data, floors=None)
+        # With noise_floor='cv' the floor is chosen on the data as given: each fold normalizes its own rows.
+        floors = self._cross_validated_floors(region1_conditionA, region2_conditionA,
+                                              region1_conditionB, region2_conditionB)
+        self._fit_normalized(*data, floors=floors)
         return self
 
     def score(self, region1_conditionA, region2_conditionA, region1_conditionB, region2_conditionB):
@@ -346,16 +422,37 @@ class cCS:
         if region1_B.shape[0] != region2_B.shape[0]:
             raise ValueError("Region 1 and 2 must have the same number of samples in conditions B.")
 
+    def _chooses_noise_floor(self):
+        """True if the noise floor is chosen by cross-validation (noise_floor='cv')."""
+        return isinstance(self.noise_floor, str) and self.noise_floor == 'cv'
+
+    def _cross_validated_floors(self, region1_A, region2_A, region1_B, region2_B):
+        """Choose the noise floor by cross-validation if ``noise_floor='cv'``.
+
+        Sets ``cv_results_`` and ``noise_floor_multiplier_`` (and removes them otherwise, so that
+        a refit with another setting does not keep those of an earlier fit).
+
+        Returns
+        -------
+        (tau_A, tau_B) for the fit on all the data, or None if the floor is not chosen here.
+        """
+        for stale in ('cv_results_', 'noise_floor_multiplier_'):
+            self.__dict__.pop(stale, None)
+        if not self._chooses_noise_floor():
+            return None
+        self._validate_fit_settings()  # the same messages as a fit at a fixed floor, before any work
+        results = cross_validate(self, region1_A, region2_A, region1_B, region2_B)
+        chosen = best_candidate(results['score'], results['multipliers'])
+        self.cv_results_ = results
+        self.noise_floor_multiplier_ = float(results['multipliers'][chosen])
+        return (float(results['floors'][chosen, 0]), float(results['floors'][chosen, 1]))
+
     def _fit_normalized(self, region1_A, region2_A, region1_B, region2_B, floors):
         """Fit on already-normalized data.
 
         floors : None (estimate from the data) or (tau_A, tau_B).
         """
-        if self.method not in _METHODS:
-            raise ValueError(f"Unknown method '{self.method}' selected.")
-        if self.max_basis_dim is not None and self.max_basis_dim < 1:
-            raise ValueError("max_basis_dim must be at least 1 (or None).")
-        self._validate_basis_truncation()
+        self._validate_fit_settings()
         cross_cov_A = region1_A.T @ region2_A  # (p, q), sum over samples
         cross_cov_B = region1_B.T @ region2_B
         if floors is None:
@@ -407,6 +504,20 @@ class cCS:
 
     def _build_meta(self):
         """Metadata describing how the fitted result was produced."""
+        meta = self._base_meta()
+        if hasattr(self, 'noise_floor_multiplier_'):  # the floor was chosen by cross-validation
+            meta.update({
+                'noise_floor_multiplier': self.noise_floor_multiplier_,
+                'cv_folds': int(self.cv_folds),
+                'cv_gap': tuple(int(gap) for gap in self.cv_gap) if np.ndim(self.cv_gap) else int(self.cv_gap),
+                'cv_components': int(self.cv_components),
+                'cv_score': str(self.cv_score),
+                'cv_multipliers': tuple(float(m) for m in self.cv_results_['multipliers']),
+            })
+        return meta
+
+    def _base_meta(self):
+        """Parameters, seed and analysis version of the fit."""
         return {
             'generated_by': 'commsubspace.cCS',
             'analysis_version': ANALYSIS_VERSION,
@@ -432,7 +543,7 @@ class cCS:
         spec = self.noise_floor
         if isinstance(spec, str):
             if spec not in _NOISE_FLOOR_MODES:
-                raise ValueError(f"Unknown noise_floor '{spec}'; use one of {_NOISE_FLOOR_MODES}, "
+                raise ValueError(f"Unknown noise_floor '{spec}'; use one of {_NOISE_FLOOR_MODES}, 'cv', "
                                  "a float, or a (tau_A, tau_B) pair.")
             if spec == 'none':
                 return (0.0, 0.0)
@@ -477,6 +588,14 @@ class cCS:
         if not self.truncate_basis:
             return 'condition_number'
         return self.basis_truncation
+
+    def _validate_fit_settings(self):
+        """Raise ValueError for an unknown method or an invalid setting of the support basis."""
+        if self.method not in _METHODS:
+            raise ValueError(f"Unknown method '{self.method}' selected.")
+        if self.max_basis_dim is not None and self.max_basis_dim < 1:
+            raise ValueError("max_basis_dim must be at least 1 (or None).")
+        self._validate_basis_truncation()
 
     def _validate_basis_truncation(self):
         """Raise ValueError for an unknown basis_truncation or an invalid tolerance."""
