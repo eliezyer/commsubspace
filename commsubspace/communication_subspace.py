@@ -11,6 +11,8 @@ from scipy.stats import zscore
 from sklearn.linear_model import LinearRegression, Ridge, RidgeCV
 from sklearn.model_selection import KFold
 
+from ._linalg import numerical_rank, robust_eigh, robust_svd
+
 
 def _column_statistics(data, ddof):
     """Column means and standard deviations of ``data``, (n, f) -> two (f,) arrays.
@@ -134,7 +136,7 @@ class CrossDecomposition:
         Xs = self._standardize(X, self.x_mean_, self.x_std_) if self.scale else X
         Ys = self._standardize(Y, self.y_mean_, self.y_std_) if self.scale else Y
 
-        max_dimension = int(min(np.linalg.matrix_rank(Xs), np.linalg.matrix_rank(Ys)))
+        max_dimension = int(min(numerical_rank(Xs), numerical_rank(Ys)))
         self.n_components_ = self._resolve_n_components(max_dimension)
 
         method = self.method.lower()
@@ -236,7 +238,7 @@ class CrossDecomposition:
         with k = min(n_features_x, n_features_y); singular values are those of
         Xs^T Ys / (n_samples - 1).
         """
-        U, S, Vt = np.linalg.svd(Xs.T @ Ys, full_matrices=False)
+        U, S, Vt = robust_svd(Xs.T @ Ys, full_matrices=False)
         return U, Vt.T, S / (Xs.shape[0] - 1)
 
     def _fit_correlation(self, Xs, Ys):
@@ -253,7 +255,7 @@ class CrossDecomposition:
         inv_sqrt_x = self._inverse_sqrt_covariance(Xs)
         inv_sqrt_y = self._inverse_sqrt_covariance(Ys)
 
-        U, s, Vt = np.linalg.svd(inv_sqrt_x @ Sigma_XY @ inv_sqrt_y, full_matrices=False)
+        U, s, Vt = robust_svd(inv_sqrt_x @ Sigma_XY @ inv_sqrt_y, full_matrices=False)
         return inv_sqrt_x @ U, inv_sqrt_y @ Vt.T, s
 
     @staticmethod
@@ -264,7 +266,7 @@ class CrossDecomposition:
         """
         # TODO: add a tol parameter.
         covariance = (data.T @ data) / (data.shape[0] - 1)
-        eigvals, eigvecs = np.linalg.eigh(covariance)
+        eigvals, eigvecs = robust_eigh(covariance)
         eigvals = np.where(eigvals < 1e-12, 1e-12, eigvals)
         return eigvecs @ np.diag(1.0 / np.sqrt(eigvals)) @ eigvecs.T
 
@@ -411,7 +413,7 @@ class ReducedRankRegress:
             Z = X - m
 
         #determining lambda
-        d, _ = np.linalg.eigh(np.dot(Z.T, Z))
+        d, _ = robust_eigh(np.dot(Z.T, Z))
         dMax = max(d)
         return np.divide(dMax * (1 - dMaxShrink), dMaxShrink)
 
@@ -484,7 +486,7 @@ class ReducedRankRegress:
         Uses an eigen-decomposition of the covariance instead of an SVD for speed.
         """
         covariance = np.dot(Yhat.T, Yhat) / (Yhat.shape[0] - 1)
-        eigenvalues, eigenvectors = np.linalg.eigh(covariance)
+        eigenvalues, eigenvectors = robust_eigh(covariance)
         order = np.argsort(eigenvalues)[::-1]
         return eigenvectors[:, order].T
 

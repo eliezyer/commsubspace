@@ -21,6 +21,8 @@ of samples), the same convention used by ``cCS``.
 
 import numpy as np
 
+from ._linalg import robust_svd
+
 
 def analytic_noise_floor(n_samples, n_features_1, n_features_2, std_1, std_2,
                          effective_n=None):
@@ -103,5 +105,5 @@ def shuffle_noise_floor(region1, region2, n_shuffles, rng):
     top_singular_values = np.empty(n_shuffles)
     for index in range(n_shuffles):
         shifted = random_circular_shift(region2, rng)
-        top_singular_values[index] = np.linalg.svd(region1.T @ shifted, compute_uv=False)[0]
+        top_singular_values[index] = robust_svd(region1.T @ shifted, compute_uv=False)[0]
     return float(top_singular_values.mean())
